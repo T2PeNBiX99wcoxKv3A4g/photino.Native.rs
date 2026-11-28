@@ -19,12 +19,24 @@ wired, but has only been built by CI, never run.
 | WebView, navigation, scripts, web messages | done | done | done |
 | Window icons, zoom, dpi, monitors, dragging, centring | done | done | partial |
 | Native dialogs (open/save/folder/message) | done | done | done |
-| Custom schemes | done | not routed | not routed |
-| Notifications | done | not routed | not routed |
+| Custom schemes, answered by managed code | done | done | done |
+| Notifications | done | done | not routed |
 | Maximized/minimized/restored callbacks | not wired | not wired | not wired |
 
 macOS has no window icons, and the zoom value is remembered rather than read back from the web
 view.
+
+The backends are laid out one concern per file, so a file stays readable:
+
+```
+src/lib.rs                 shared types, settings, the Linux backend
+src/exports.rs             the C ABI
+src/windows.rs             the window, WebView2, window calls, the message loop
+src/windows/dialogs.rs     the shell dialogs and the message box
+src/windows/notifications.rs  the toast, its app id and its Start Menu shortcut
+src/macos.rs               the window, WKWebView, window calls
+```
+
 
 `Photino_Invoke` blocks until the main loop ran the work, which is what keeps the managed delegate
 alive for the duration of the call; a call from the main thread runs it directly.
