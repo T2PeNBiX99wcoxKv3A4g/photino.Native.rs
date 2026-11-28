@@ -117,6 +117,32 @@ cp target/release/libphotino_native.dylib Photino.Native.dylib
 
 The result replaces the `Photino.Native` library that `Photino.NET` loads.
 
+## Build and copy
+
+`build-and-copy.ps1` and `build-and-copy.sh` do the build and put the library into the projects
+that vendor it, so a checkout does not need the `cp` above. Targets live in a JSON file, which
+keeps machine-specific paths out of the script:
+
+```json
+{
+  "libsDirectory": "Libs",
+  "targets": [
+    { "name": "MyApp", "path": "../MyApp/MyApp" }
+  ]
+}
+```
+
+Copy `build-and-copy.config.example.json` to `build-and-copy.config.json` and edit it; the local
+file is ignored by git, the example is committed. Each target gets the library for this operating
+system under the name `Photino.NET` loads (`Photino.Native.dll`, `.so` or `.dylib`). A target whose
+copy already has the same bytes is skipped, so this can run on every build.
+
+```
+pwsh ./build-and-copy.ps1                 # release
+pwsh ./build-and-copy.ps1 -Debug          # debug profile
+./build-and-copy.sh                       # the same on Linux and macOS
+```
+
 ## Startup
 
 On Windows the browser process is started before the window is created and the window is shown

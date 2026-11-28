@@ -2,5 +2,7 @@ target/
 
 # Scratch from running a host application in the checkout
 .idea/
-.yafm-index.db
+**/.yafm-index.db
 
+# Local build-and-copy targets, machine specific
+build-and-copy.config.json

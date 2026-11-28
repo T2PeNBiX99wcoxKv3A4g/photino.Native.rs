@@ -1,0 +1,9 @@
+{
+  "libsDirectory": "Libs",
+  "targets": [
+    {
+      "name": "MyApp",
+      "path": "../MyApp/MyApp"
+    }
+  ]
+}
