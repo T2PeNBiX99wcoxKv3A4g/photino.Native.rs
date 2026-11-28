@@ -7,7 +7,10 @@ use super::*;
 #[cfg(target_os = "linux")]
 use platform as host;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+use crate::windows_backend as host;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod unsupported {
     use super::*;
 
@@ -91,7 +94,7 @@ mod unsupported {
     pub fn show_notification(_title: &str, _body: &str) {}
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use unsupported as host;
 
 fn string(value: *const c_char) -> String {

@@ -98,6 +98,10 @@ fn text(value: *const c_char) -> Option<String> {
     Some(unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
 }
 
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod windows_backend;
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
