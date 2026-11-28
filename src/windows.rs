@@ -448,30 +448,39 @@ pub fn execute_script(script: &str) -> bool {
 
 pub fn invoke(action: Action) {
     trace("invoke entry");
+
+    // Both calls only read the current thread and the window's owner, so the lock is released
+    // before anything waits: the work itself needs the same lock.
+    let Some((hwnd, on_window_thread)) = with(|window| unsafe {
+        (
+            window.hwnd,
+            GetWindowThreadProcessId(window.hwnd, None) == GetCurrentThreadId(),
+        )
+    }) else {
+        return;
+    };
+
+    if on_window_thread {
+        trace("invoke direct");
+        action();
+        return;
+    }
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    if let Ok(mut slot) = INVOKE_DONE.lock() {
+        *slot = Some(sender);
+    }
+
+    trace("invoke posted");
+
     // On the window's own thread the work is simply done; from another thread it is posted and
     // waited for, which is also what keeps the caller's delegate alive while it runs.
-    with(|window| {
-        // SAFETY: both calls read state of the current thread and the live window.
-        unsafe {
-            let owner = GetWindowThreadProcessId(window.hwnd, None);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(0));
+    }
 
-            if owner == GetCurrentThreadId() {
-                trace("invoke direct");
-                action();
-                return;
-            }
-
-            let (sender, receiver) = std::sync::mpsc::channel();
-
-            if let Ok(mut slot) = INVOKE_DONE.lock() {
-                *slot = Some(sender);
-            }
-
-            trace("invoke posted");
-            let _ = PostMessageW(Some(window.hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(0));
-            let _ = receiver.recv();
-        }
-    });
+    let _ = receiver.recv();
 }
 
 pub fn quit() {
