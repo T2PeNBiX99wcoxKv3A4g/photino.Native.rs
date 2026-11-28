@@ -1,1 +1,6 @@
 target/
+
+# Scratch from running a host application in the checkout
+.idea/
+.yafm-index.db
+
