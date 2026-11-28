@@ -81,9 +81,15 @@ Three details of the ABI are easy to get wrong, and each cost time once already:
   message back into the window procedure on the same thread. The callbacks are copied out of their
   slot before they run for the same reason: a handler may register another one.
 - `WebResourceResponse` is this project's own extension to the ABI (stock Photino has no resource
-  handler). Every pointer in it — the record, the two strings and the body — is allocated by the
-  managed side with `Marshal.AllocCoTaskMem`, so the native side frees it with `CoTaskMemFree` on
-  Windows and `free` on Linux and macOS. Changing either side's allocator corrupts the heap.
+  handler). Every pointer in it — the record, the strings, the body and the optional file path — is
+  allocated by the managed side with `Marshal.AllocCoTaskMem`/`StringToCoTaskMemAuto`, so the native
+  side frees it with `CoTaskMemFree` on Windows and `free` on Linux and macOS. Changing either
+  side's allocator corrupts the heap.
+- A request the handler does not answer returns null, which leaves it open: the native side holds
+  the browser's deferral (or the task) and finishes it when `Photino_ReplyResource(request_id, …)`
+  arrives, from any thread. An answer that names a file is streamed from disk — WebView2 reads it
+  through an `IStream`, WebKit through a `GFileInputStream`, and WKWebView in 64 KiB pieces — so a
+  large download never passes through the app's heap.
 
 ## Build
 

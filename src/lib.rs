@@ -39,6 +39,8 @@ pub struct WebResourceResponse {
     pub headers: *mut c_char,
     pub body: *const c_void,
     pub body_length: c_int,
+    /// A file to stream instead of `body`; null means the body carries the content.
+    pub file_path: *mut c_char,
 }
 
 pub type ResourceCallback = extern "C" fn(*const c_char, *const c_char) -> *mut WebResourceResponse;
@@ -46,13 +48,116 @@ pub type ResourceCallback = extern "C" fn(*const c_char, *const c_char) -> *mut 
 /// Answers one request for one of the app's custom schemes, with the method, the headers and the
 /// body of the request as well. This is what lets managed code serve a whole interface — pages,
 /// scripts, images and calls with a body — without a local server.
+///
+/// Returning null means "later": the request waits for `Photino_ReplyResource(request_id, …)`, so
+/// the caller is free to do its work off the thread the request arrived on.
 pub type ResourceRequestCallback = extern "C" fn(
+    request_id: u64,
     url: *const c_char,
     method: *const c_char,
     headers: *const c_char,
     body: *const u8,
     body_length: usize,
 ) -> *mut WebResourceResponse;
+
+/// Handed out in order, one per request, so a reply can name the request it answers.
+pub fn next_resource_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One answer from the managed side, read out of the record it allocated.
+pub struct Answer {
+    pub status: c_int,
+    pub content_type: String,
+    pub headers: String,
+    pub body: Vec<u8>,
+    /// A file to stream instead of the body.
+    pub file: Option<String>,
+}
+
+/// Reads one `WebResourceResponse` and frees it with the allocator the managed side used `free`
+/// for; `decode` turns its strings into Rust ones, which are UTF-16 on Windows and UTF-8 elsewhere.
+///
+/// # Safety
+///
+/// `answer` must be a record the managed side allocated and handed over, and it is freed here.
+pub unsafe fn take_answer(
+    answer: *mut WebResourceResponse,
+    decode: fn(*const c_char) -> String,
+    free: unsafe fn(*mut c_void),
+) -> Option<Answer> {
+    if answer.is_null() {
+        return None;
+    }
+
+    let record = &*answer;
+
+    let status = if record.status_code > 0 {
+        record.status_code
+    } else {
+        200
+    };
+
+    let content_type = if record.content_type.is_null() {
+        String::new()
+    } else {
+        decode(record.content_type)
+    };
+
+    let headers = if record.headers.is_null() {
+        String::new()
+    } else {
+        decode(record.headers)
+    };
+
+    let file = if record.file_path.is_null() {
+        None
+    } else {
+        Some(decode(record.file_path))
+    }
+    .filter(|path| !path.is_empty());
+
+    let body = if record.body.is_null() || record.body_length <= 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+    };
+
+    free(record.content_type.cast());
+    free(record.headers.cast());
+    free(record.body as *mut c_void);
+    free(record.file_path.cast());
+    free(answer.cast());
+
+    Some(Answer {
+        status,
+        content_type,
+        headers,
+        body,
+        file,
+    })
+}
+
+/// Frees a record for a request that no longer exists, without reading it.
+///
+/// # Safety
+///
+/// Same as `take_answer`.
+pub unsafe fn free_answer(answer: *mut WebResourceResponse, free: unsafe fn(*mut c_void)) {
+    if answer.is_null() {
+        return;
+    }
+
+    let record = &*answer;
+
+    free(record.content_type.cast());
+    free(record.headers.cast());
+    free(record.body as *mut c_void);
+    free(record.file_path.cast());
+    free(answer.cast());
+}
 
 /// The handler set with `Photino_SetResourceHandler`, if any. Used in preference to the per-window
 /// `custom_scheme_handler` the constructor carries.
@@ -241,6 +346,10 @@ mod platform {
         static NOTIFICATION_APP_ID: RefCell<Option<String>> = const { RefCell::new(None) };
         static NOTIFICATION_ICON: RefCell<Option<String>> = const { RefCell::new(None) };
         static NOTIFICATION_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+
+        /// Scheme requests waiting for an answer that arrives later.
+        static DEFERRED: RefCell<std::collections::HashMap<u64, webkit2gtk::URISchemeRequest>> =
+            RefCell::new(std::collections::HashMap::new());
 
         /// The status icon and its menu, kept alive while the icon is shown.
         static TRAY: RefCell<Option<(glib::Object, gtk::Menu)>> = const { RefCell::new(None) };
@@ -1413,8 +1522,7 @@ pub fn start_dragging() {
     /// Registers the caller's schemes with WebKit, answering through the same managed callback.
     /// Serves every registered scheme: requests come from the page, answers come from managed code.
     pub fn register_schemes(names: &[*const c_char; 16], handler: Option<ResourceCallback>) {
-        use gtk::prelude::*;
-        use webkit2gtk::{URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt};
+        use webkit2gtk::URISchemeRequestExt;
 
         let context = webkit2gtk::WebContext::default().expect("default web context");
 
@@ -1459,72 +1567,118 @@ pub fn start_dragging() {
                 let uri_c = CString::new(uri.as_bytes()).unwrap_or_default();
                 let method_c = CString::new(method.as_bytes()).unwrap_or_default();
 
-                // SAFETY: the managed side reads every one of these during the call only.
+                let Some(rich) = resource_handler() else {
+                    // SAFETY: the managed side reads its arguments during the call only.
+                    let answer = unsafe { legacy(uri_c.as_ptr(), ptr::null()) };
+                    finish_scheme(&request, answer);
+                    return;
+                };
+
+                let id = next_resource_id();
+
+                // SAFETY: the managed side reads its arguments during the call only.
                 let answer = unsafe {
-                    match resource_handler() {
-                        Some(rich) => rich(
-                            uri_c.as_ptr(),
-                            method_c.as_ptr(),
-                            ptr::null(),
-                            body.as_ptr(),
-                            body.len(),
-                        ),
-                        None => legacy(uri_c.as_ptr(), ptr::null()),
-                    }
+                    rich(
+                        id,
+                        uri_c.as_ptr(),
+                        method_c.as_ptr(),
+                        ptr::null(),
+                        body.as_ptr(),
+                        body.len(),
+                    )
                 };
 
                 if answer.is_null() {
+                    // The managed side answers later; the request waits for it.
+                    DEFERRED.with(|slot| {
+                        slot.borrow_mut().insert(id, request.clone());
+                    });
+
                     return;
                 }
 
-                // SAFETY: the managed side hands over a record it allocated for us to read once.
-                let (status, content_type, body_bytes) = unsafe {
-                    let record = &*answer;
-
-                    let body_bytes: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
-                        Vec::new()
-                    } else {
-                        // SAFETY: body points to body_length bytes owned by the caller until we free it.
-                        std::slice::from_raw_parts(
-                            record.body.cast::<u8>(),
-                            record.body_length as usize,
-                        )
-                        .to_vec()
-                    };
-
-                    let content_type = if record.content_type.is_null() {
-                        "application/octet-stream".to_string()
-                    } else {
-                        CStr::from_ptr(record.content_type)
-                            .to_string_lossy()
-                            .into_owned()
-                    };
-
-                    (record.status_code, content_type, body_bytes)
-                };
-
-                // The managed side allocated these with CoTaskMem, which is malloc here.
-                unsafe {
-                    let record = &*answer;
-                    libc::free(record.content_type as *mut c_void);
-                    libc::free(record.headers as *mut c_void);
-                    libc::free(record.body as *mut c_void);
-                    libc::free(answer as *mut c_void);
-                }
-
-                let stream =
-                    gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&body_bytes));
-                let response = URISchemeResponse::new(&stream, body_bytes.len() as i64);
-
-                response.set_content_type(&content_type);
-
-                if status > 0 {
-                    response.set_status(status as u32, None);
-                }
-
-                request.finish_with_response(&response);
+                finish_scheme(&request, answer);
             });
         }
+    }
+
+    /// Answers one request, streaming a file when the answer names one.
+    fn finish_scheme(request: &webkit2gtk::URISchemeRequest, answer: *mut WebResourceResponse) {
+        use webkit2gtk::{URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt};
+
+        // SAFETY: the managed side allocated the record for one read, and this frees it with the
+        // allocator it used.
+        let Some(answer) = (unsafe { take_answer(answer, managed_string, free_managed) }) else {
+            return;
+        };
+
+        let response = match answer.file {
+            Some(path) => {
+                let file = gtk::gio::File::for_path(&path);
+
+                let Ok(stream) = file.read(None::<&gtk::gio::Cancellable>) else {
+                    return;
+                };
+
+                let length = file
+                    .query_info(
+                        "standard::size",
+                        gtk::gio::FileQueryInfoFlags::NONE,
+                        None::<&gtk::gio::Cancellable>,
+                    )
+                    .map(|info| info.size())
+                    .unwrap_or(-1);
+
+                URISchemeResponse::new(&stream, length)
+            }
+            None => {
+                let stream =
+                    gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&answer.body));
+
+                URISchemeResponse::new(&stream, answer.body.len() as i64)
+            }
+        };
+
+        if !answer.content_type.is_empty() {
+            response.set_content_type(&answer.content_type);
+        }
+
+        if answer.status > 0 {
+            response.set_status(answer.status as u32, None);
+        }
+
+        request.finish_with_response(&response);
+    }
+
+    /// The answer to a request that was left open; the GTK thread finishes it.
+    pub fn reply_resource(id: u64, answer: *mut WebResourceResponse) {
+        // A pointer is not `Send`, and the request must be finished where it was made.
+        let answer = answer as usize;
+
+        glib::MainContext::default().invoke(move || {
+            let request = DEFERRED.with(|slot| slot.borrow_mut().remove(&id));
+
+            match request {
+                Some(request) => finish_scheme(&request, answer as *mut WebResourceResponse),
+                // SAFETY: nothing will read the answer, so it is only freed.
+                None => unsafe { free_answer(answer as *mut WebResourceResponse, free_managed) },
+            }
+        });
+    }
+
+    /// A string the managed side allocated: UTF-8 here, and it stays alive for the call.
+    fn managed_string(value: *const c_char) -> String {
+        if value.is_null() {
+            return String::new();
+        }
+
+        // SAFETY: the managed side NUL-terminates the string.
+        unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+    }
+
+    /// Frees what managed code allocated: `AllocCoTaskMem` is `malloc` here.
+    unsafe fn free_managed(pointer: *mut c_void) {
+        libc::free(pointer);
     }
 
     fn serde_escape(value: &str) -> String {

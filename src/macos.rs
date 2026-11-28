@@ -166,6 +166,10 @@ static LEGACY_RESOURCE: Mutex<Option<ResourceCallback>> = Mutex::new(None);
 
 thread_local! {
     static SCHEME_HANDLERS: RefCell<Vec<Retained<SchemeHandler>>> = const { RefCell::new(Vec::new()) };
+
+    /// Scheme requests waiting for an answer that arrives later.
+    static DEFERRED: RefCell<std::collections::HashMap<u64, Retained<ProtocolObject<dyn WKURLSchemeTask>>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 // Answers the app's own schemes from managed code. WebKit hands over one task per request and the
@@ -203,7 +207,7 @@ impl SchemeHandler {
 /// everything managed code allocated for it.
 fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
     // SAFETY: the task and the request it returns are alive for the length of this call.
-    unsafe {
+    let (id, url_c, method_c, headers_c, body) = unsafe {
         let request = task.request();
 
         let url = request
@@ -234,83 +238,111 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
             .map(|data| data.to_vec())
             .unwrap_or_default();
 
-        let url_c = std::ffi::CString::new(url).unwrap_or_default();
-        let method_c = std::ffi::CString::new(method).unwrap_or_default();
-        let headers_c = std::ffi::CString::new(header_text).unwrap_or_default();
+        (
+            next_resource_id(),
+            std::ffi::CString::new(url).unwrap_or_default(),
+            std::ffi::CString::new(method).unwrap_or_default(),
+            std::ffi::CString::new(header_text).unwrap_or_default(),
+            body,
+        )
+    };
 
-        let answer = match resource_handler() {
-            Some(rich) => rich(
-                url_c.as_ptr(),
-                method_c.as_ptr(),
-                headers_c.as_ptr(),
-                body.as_ptr(),
-                body.len(),
-            ),
-            None => match LEGACY_RESOURCE.lock().ok().and_then(|slot| *slot) {
-                Some(legacy) => legacy(url_c.as_ptr(), headers_c.as_ptr()),
-                None => std::ptr::null_mut(),
-            },
+    let Some(rich) = resource_handler() else {
+        let legacy = LEGACY_RESOURCE.lock().ok().and_then(|slot| *slot);
+
+        let answer = match legacy {
+            Some(legacy) => legacy(url_c.as_ptr(), headers_c.as_ptr()),
+            None => std::ptr::null_mut(),
         };
 
-        if answer.is_null() {
-            return;
+        deliver(task, answer);
+        return;
+    };
+
+    // SAFETY: the managed side reads its arguments during the call only.
+    let answer = rich(
+        id,
+        url_c.as_ptr(),
+        method_c.as_ptr(),
+        headers_c.as_ptr(),
+        body.as_ptr(),
+        body.len(),
+    );
+
+    if answer.is_null() {
+        // The managed side answers later; WebKit keeps the task alive for it.
+        if let Some(retained) = retain(task) {
+            DEFERRED.with(|slot| {
+                slot.borrow_mut().insert(id, retained);
+            });
         }
 
-        // SAFETY: the managed side hands over a record it allocated for us to read once.
-        let (status, content_type, extra_headers, body_bytes) = {
-            let record = &*answer;
+        return;
+    }
 
-            let body_bytes: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize)
-                    .to_vec()
-            };
+    deliver(task, answer);
+}
 
-            let content_type = if record.content_type.is_null() {
-                "application/octet-stream".to_string()
-            } else {
-                std::ffi::CStr::from_ptr(record.content_type)
-                    .to_string_lossy()
-                    .into_owned()
-            };
+/// The answer to a request that was left open, delivered on the main thread.
+pub fn reply_resource(id: u64, answer: *mut WebResourceResponse) {
+    // A pointer is not `Send`, and WebKit is only driven from the main thread.
+    let answer = answer as usize;
 
-            let extra_headers = if record.headers.is_null() {
-                String::new()
-            } else {
-                std::ffi::CStr::from_ptr(record.headers)
-                    .to_string_lossy()
-                    .into_owned()
-            };
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let task = DEFERRED.with(|slot| slot.borrow_mut().remove(&id));
 
-            let status = if record.status_code > 0 {
-                record.status_code as isize
-            } else {
-                200
-            };
+        match task {
+            Some(task) => deliver(&task, answer as *mut WebResourceResponse),
+            // SAFETY: nothing will read the answer, so it is only freed.
+            None => unsafe { free_answer(answer as *mut WebResourceResponse, free_managed) },
+        }
+    });
+}
 
-            (status, content_type, extra_headers, body_bytes)
-        };
+/// Keeps a WebKit task alive after the callback that handed it over returns.
+fn retain(
+    task: &ProtocolObject<dyn WKURLSchemeTask>,
+) -> Option<Retained<ProtocolObject<dyn WKURLSchemeTask>>> {
+    // SAFETY: the object is a live WebKit task; retaining it adds one reference.
+    unsafe {
+        Retained::retain(
+            task as *const ProtocolObject<dyn WKURLSchemeTask>
+                as *mut ProtocolObject<dyn WKURLSchemeTask>,
+        )
+    }
+}
 
-        // The managed side allocated these with CoTaskMem, which is malloc here.
-        {
-            let record = &*answer;
-            libc::free(record.content_type as *mut c_void);
-            libc::free(record.headers as *mut c_void);
-            libc::free(record.body as *mut c_void);
-            libc::free(answer as *mut c_void);
+/// Copies one answer into the task WebKit is waiting on, streaming a file when the answer names one.
+fn deliver(task: &ProtocolObject<dyn WKURLSchemeTask>, answer: *mut WebResourceResponse) {
+    // SAFETY: the managed side allocated the record for one read, and this frees it with the
+    // allocator it used.
+    let Some(answer) = (unsafe { take_answer(answer, managed_string, free_managed) }) else {
+        return;
+    };
+
+    let status = answer.status as isize;
+    let length = match answer.file.as_deref().and_then(file_length) {
+        Some(length) => length,
+        None => answer.body.len(),
+    };
+
+    // SAFETY: building the response from values that outlive the call.
+    unsafe {
+        let request = task.request();
+
+        let mut names = vec![NSString::from_str("Content-Type")];
+        let mut values = vec![NSString::from_str(if answer.content_type.is_empty() {
+            "application/octet-stream"
+        } else {
+            &answer.content_type
+        })];
+
+        if answer.file.is_some() {
+            names.push(NSString::from_str("Content-Length"));
+            values.push(NSString::from_str(&length.to_string()));
         }
 
-        let mut names = vec![
-            NSString::from_str("Content-Type"),
-            NSString::from_str("Content-Length"),
-        ];
-        let mut values = vec![
-            NSString::from_str(&content_type),
-            NSString::from_str(&body_bytes.len().to_string()),
-        ];
-
-        for line in extra_headers.split("\r\n").filter(|line| !line.is_empty()) {
+        for line in answer.headers.split("\r\n").filter(|line| !line.is_empty()) {
             if let Some((name, value)) = line.split_once(':') {
                 names.push(NSString::from_str(name.trim()));
                 values.push(NSString::from_str(value.trim()));
@@ -349,18 +381,70 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
 
         task.didReceiveResponse(&response);
 
-        if !body_bytes.is_empty() {
-            let data = NSData::initWithBytes_length(
-                NSData::alloc(),
-                body_bytes.as_ptr().cast(),
-                body_bytes.len() as NSUInteger,
-            );
+        match answer.file.as_deref() {
+            Some(path) => stream_file(task, path),
+            None => {
+                if !answer.body.is_empty() {
+                    let data = NSData::initWithBytes_length(
+                        NSData::alloc(),
+                        answer.body.as_ptr().cast(),
+                        answer.body.len() as NSUInteger,
+                    );
 
-            task.didReceiveData(&data);
+                    task.didReceiveData(&data);
+                }
+            }
         }
 
         task.didFinish();
     }
+}
+
+/// Sends a file in chunks, so a large download never passes through this process's heap at once.
+fn stream_file(task: &ProtocolObject<dyn WKURLSchemeTask>, path: &str) {
+    use objc2_foundation::NSFileHandle;
+
+    // SAFETY: the handle reads a file the app named and is closed when it is dropped.
+    unsafe {
+        let Some(handle) = NSFileHandle::fileHandleForReadingAtPath(&NSString::from_str(path)) else {
+            return;
+        };
+
+        loop {
+            #[allow(deprecated)]
+            let chunk = handle.readDataOfLength(64 * 1024);
+
+            if chunk.length() == 0 {
+                break;
+            }
+
+            task.didReceiveData(&chunk);
+        }
+
+        #[allow(deprecated)]
+        handle.closeFile();
+    }
+}
+
+fn file_length(path: &str) -> Option<usize> {
+    std::fs::metadata(path).ok().map(|meta| meta.len() as usize)
+}
+
+/// A string the managed side allocated: UTF-8 here, and it stays alive for the call.
+fn managed_string(value: *const c_char) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+
+    // SAFETY: the managed side NUL-terminates the string.
+    unsafe { std::ffi::CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Frees what managed code allocated: `AllocCoTaskMem` is `malloc` here.
+unsafe fn free_managed(pointer: *mut c_void) {
+    libc::free(pointer);
 }
 
 define_class!(

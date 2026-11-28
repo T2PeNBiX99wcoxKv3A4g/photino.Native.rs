@@ -34,6 +34,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSDictionary",
     "NSURLResponse",
     "NSObject",
+    "NSFileHandle",
 ] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",

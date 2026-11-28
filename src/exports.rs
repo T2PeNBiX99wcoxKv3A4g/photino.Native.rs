@@ -139,6 +139,8 @@ mod unsupported {
         None
     }
 
+    pub fn reply_resource(_request_id: u64, _answer: *mut WebResourceResponse) {}
+
     pub fn set_tray_icon(
         _tooltip: &str,
         _icon_file: &str,
@@ -544,6 +546,16 @@ pub extern "C" fn Photino_ShowNotificationEx(
         &string(attribution),
         callback,
     ))
+}
+
+/// Answers a scheme request that the handler left open, as `Photino_ReplyResource` describes.
+#[no_mangle]
+pub extern "C" fn Photino_ReplyResource(
+    _instance: *mut c_void,
+    request_id: u64,
+    answer: *mut WebResourceResponse,
+) {
+    host::reply_resource(request_id, answer);
 }
 
 /// Adds or replaces the notification-area icon. The menu is one "id=label" per line, with a line

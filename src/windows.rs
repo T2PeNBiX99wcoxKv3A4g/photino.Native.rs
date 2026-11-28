@@ -15,12 +15,14 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED, STGM_READ, STGM_SHARE_DENY_NONE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
-use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::*;
@@ -78,6 +80,7 @@ static INVOKE_WAITERS: std::sync::LazyLock<
 static INVOKE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const WM_INVOKE: u32 = WM_USER + 2;
 const WM_SEND_MESSAGE: u32 = WM_USER + 3;
+const WM_RESOURCE_REPLY: u32 = WM_USER + 4;
 
 fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
     let guard = CURRENT.lock().ok()?;
@@ -261,6 +264,10 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
 
+            LRESULT(0)
+        }
+        WM_RESOURCE_REPLY => {
+            complete_resource(wparam.0 as u64, lparam.0 as *mut WebResourceResponse);
             LRESULT(0)
         }
         WM_SEND_MESSAGE => {
@@ -559,75 +566,159 @@ fn take_string(value: PWSTR) -> String {
     text
 }
 
-/// Turns the record managed code returned into a WebView2 response and frees its memory.
-fn reply(
+/// One scheme request waiting for its answer from managed code.
+struct Deferred {
+    environment: ICoreWebView2Environment,
+    args: ICoreWebView2WebResourceRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+// SAFETY: the map and its objects are only touched on the window's thread — the handler and the
+// posted reply both run there — and the mutex keeps the map itself sound.
+unsafe impl Send for Deferred {}
+
+static DEFERRED: Mutex<Option<std::collections::HashMap<u64, Deferred>>> = Mutex::new(None);
+
+/// Frees what managed code allocated: `AllocCoTaskMem` on that side is `CoTaskMemAlloc` here.
+unsafe fn free_managed(pointer: *mut c_void) {
+    CoTaskMemFree(Some(pointer as *const c_void));
+}
+
+/// Turns the record managed code returned into a WebView2 response, streaming a file when the
+/// answer names one, and completes the deferral that held the request.
+fn finish(
     environment: &ICoreWebView2Environment,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
     answer: *mut WebResourceResponse,
+    deferral: Option<&ICoreWebView2Deferral>,
 ) {
-    if answer.is_null() {
+    // SAFETY: the managed side allocated every pointer for exactly one read, and the allocator it
+    // used is the one this frees with.
+    let Some(answer) = (unsafe { take_answer(answer, auto_string, free_managed) }) else {
+        if let Some(deferral) = deferral {
+            unsafe { let _ = deferral.Complete(); }
+        }
+
         return;
+    };
+
+    let mut headers = String::new();
+
+    if !answer.content_type.is_empty()
+        && !answer.headers.to_ascii_lowercase().contains("content-type:")
+    {
+        headers.push_str(&format!("Content-Type: {}\r\n", answer.content_type));
     }
 
-    // SAFETY: the managed side allocated every pointer for exactly one read.
-    unsafe {
-        let record = &*answer;
-        let status = if record.status_code > 0 {
-            record.status_code
-        } else {
-            200
-        };
+    if !answer.headers.is_empty() {
+        headers.push_str(&answer.headers);
 
-        let content_type = if record.content_type.is_null() {
-            "application/octet-stream".to_string()
-        } else {
-            auto_string(record.content_type)
-        };
-
-        let extra = auto_string(record.headers);
-
-        let body: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize)
-                .to_vec()
-        };
-
-        let mut headers = String::new();
-
-        if !extra.to_ascii_lowercase().contains("content-type:") {
-            headers.push_str(&format!("Content-Type: {content_type}\\r\\n"));
+        if !headers.ends_with("\r\n") {
+            headers.push_str("\r\n");
         }
+    }
 
-        if !extra.is_empty() {
-            headers.push_str(&extra);
-
-            if !headers.ends_with("\\r\\n") {
-                headers.push_str("\\r\\n");
-            }
+    // A file is handed to WebView2 as a stream over the file, so a large download never passes
+    // through this process's heap.
+    let file_stream = answer.file.as_deref().and_then(|path| {
+        // SAFETY: opening a readable stream over a file the app named.
+        unsafe {
+            SHCreateStreamOnFileEx(
+                &HSTRING::from(path),
+                STGM_READ.0 | STGM_SHARE_DENY_NONE.0,
+                0,
+                false,
+                None,
+            )
+            .ok()
         }
+    });
 
-        if !headers.to_ascii_lowercase().contains("content-length:") {
-            headers.push_str(&format!("Content-Length: {}\\r\\n", body.len()));
-        }
+    if answer.file.is_some() && file_stream.is_none() {
+        trace(&format!("resource: could not open {:?}", answer.file));
+    }
 
-        trace(&format!("reply status {} headers {:?}", status, headers));
-        if let Some(stream) = SHCreateMemStream(Some(&body)) {
+    if !headers.to_ascii_lowercase().contains("content-length:")
+        && answer.file.is_none()
+    {
+        headers.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
+    }
+
+    trace(&format!("reply status {} headers {:?}", answer.status, headers));
+
+    // SAFETY: the body outlives the stream, which copies nothing until it is read.
+    let stream = file_stream.or_else(|| unsafe { SHCreateMemStream(Some(&answer.body)) });
+
+    if let Some(stream) = stream {
+        // SAFETY: the environment and args belong to this request; the response is set before the
+        // deferral completes.
+        unsafe {
             if let Ok(response) = environment.CreateWebResourceResponse(
                 &stream,
-                status,
-                &HSTRING::from(reason_phrase(status)),
+                answer.status,
+                &HSTRING::from(reason_phrase(answer.status)),
                 &HSTRING::from(headers),
             ) {
                 let _ = args.SetResponse(&response);
             }
         }
-
-        CoTaskMemFree(Some(record.content_type as *const c_void));
-        CoTaskMemFree(Some(record.headers as *const c_void));
-        CoTaskMemFree(Some(record.body));
-        CoTaskMemFree(Some(answer as *const c_void));
     }
+
+    if let Some(deferral) = deferral {
+        // SAFETY: this is the deferral the request was held with.
+        unsafe { let _ = deferral.Complete(); }
+    }
+}
+
+/// The answer to a request that was left open: set it on the window thread, where WebView2 expects
+/// it, and complete the request there.
+pub fn reply_resource(id: u64, answer: *mut WebResourceResponse) {
+    let Some(hwnd) = hwnd() else {
+        // SAFETY: nothing will read the answer, so it is just freed.
+        unsafe { free_answer(answer, free_managed) };
+        return;
+    };
+
+    if on_window_thread() {
+        complete_resource(id, answer);
+        return;
+    }
+
+    // SAFETY: the window procedure frees the pointer, which came from managed code with
+    // CoTaskMemAlloc and stays valid until it does.
+    unsafe {
+        if PostMessageW(
+            Some(hwnd),
+            WM_RESOURCE_REPLY,
+            WPARAM(id as usize),
+            LPARAM(answer as isize),
+        )
+        .is_err()
+        {
+            free_answer(answer, free_managed);
+        }
+    }
+}
+
+/// Runs on the window thread: takes the waiting request and answers it.
+pub(super) fn complete_resource(id: u64, answer: *mut WebResourceResponse) {
+    let deferred = DEFERRED
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.as_mut().and_then(|map| map.remove(&id)));
+
+    let Some(deferred) = deferred else {
+        // SAFETY: the request is gone, so the answer is only freed.
+        unsafe { free_answer(answer, free_managed) };
+        return;
+    };
+
+    finish(
+        &deferred.environment,
+        &deferred.args,
+        answer,
+        Some(&deferred.deferral),
+    );
 }
 
 /// The reason phrase for the status codes an app is likely to answer with.
@@ -752,7 +843,7 @@ fn serve_resource(
                 uri_c.as_ptr() as *const c_char,
                 headers_c.as_ptr() as *const c_char,
             );
-            reply(environment, args, answer);
+            finish(environment, args, answer, None);
 
             return;
         };
@@ -761,15 +852,41 @@ fn serve_resource(
         let method_c = wide(&method);
         let headers_c = wide(&header_text);
 
+        let id = next_resource_id();
+
         let answer = handler(
+            id,
             uri_c.as_ptr() as *const c_char,
             method_c.as_ptr() as *const c_char,
             headers_c.as_ptr() as *const c_char,
             body.as_ptr(),
             body.len(),
         );
+
+        if answer.is_null() {
+            // The managed side answers later, so the request is held open until it does.
+            // SAFETY: the deferral belongs to this event, and the args stay valid while it is held.
+            match args.GetDeferral() {
+                Ok(deferral) => {
+                    if let Ok(mut slot) = DEFERRED.lock() {
+                        slot.get_or_insert_with(std::collections::HashMap::new).insert(
+                            id,
+                            Deferred {
+                                environment: environment.clone(),
+                                args: args.clone(),
+                                deferral,
+                            },
+                        );
+                    }
+                }
+                Err(error) => trace(&format!("resource: no deferral ({error:?})")),
+            }
+
+            return;
+        }
+
         trace(&format!("resource answer {:?}", answer));
-        reply(environment, args, answer);
+        finish(environment, args, answer, None);
     }
 }
 
