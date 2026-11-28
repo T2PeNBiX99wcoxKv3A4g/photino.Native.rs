@@ -97,10 +97,51 @@ mod unsupported {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use unsupported as host;
 
+/// A string arriving from the managed side. Windows hands these over as UTF-16 (CharSet.Auto),
+/// everything else as UTF-8.
+#[cfg(windows)]
+fn string(value: *const c_char) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+
+    let units = value as *const u16;
+    let mut length = 0usize;
+
+    // SAFETY: the managed side always passes a NUL-terminated UTF-16 string.
+    unsafe {
+        while *units.add(length) != 0 {
+            length += 1;
+        }
+
+        String::from_utf16_lossy(std::slice::from_raw_parts(units, length))
+    }
+}
+
+#[cfg(not(windows))]
 fn string(value: *const c_char) -> String {
     text(value).unwrap_or_default()
 }
 
+/// A string handed back to the managed side, in the same encoding it reads with.
+#[cfg(windows)]
+fn to_c(value: String) -> *mut c_char {
+    let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: the copy outlives the call; the managed side reads it and does not free it.
+    unsafe {
+        let memory = libc::malloc(units.len() * 2).cast::<u16>();
+
+        if memory.is_null() {
+            return ptr::null_mut();
+        }
+
+        std::ptr::copy_nonoverlapping(units.as_ptr(), memory, units.len());
+        memory as *mut c_char
+    }
+}
+
+#[cfg(not(windows))]
 fn to_c(value: String) -> *mut c_char {
     match CString::new(value) {
         Ok(value) => value.into_raw(),

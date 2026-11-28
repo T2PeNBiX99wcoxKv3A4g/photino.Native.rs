@@ -1,6 +1,5 @@
 // Windows backend: an HWND and WebView2 behind the same ABI as the other platforms.
 
-use std::cell::RefCell;
 use std::ffi::c_int;
 use std::sync::Mutex;
 
@@ -26,9 +25,13 @@ pub struct Window {
     pub title: String,
 }
 
-thread_local! {
-    static CURRENT: RefCell<Option<Window>> = const { RefCell::new(None) };
-}
+/// The window and its WebView2 objects. Every WebView2 call is made on the thread that owns the
+/// window, so sharing them between threads is safe as long as that holds.
+struct Shared(Window);
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
 
 struct Callbacks {
     closing: Option<ClosingCallback>,
@@ -45,11 +48,13 @@ const WM_INVOKE: u32 = WM_USER + 2;
 const WM_SEND_MESSAGE: u32 = WM_USER + 3;
 
 fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
-    CURRENT.with(|slot| slot.borrow().as_ref().map(work))
+    let guard = CURRENT.lock().ok()?;
+    guard.as_ref().map(|shared| work(&shared.0))
 }
 
 fn with_mut<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
-    CURRENT.with(|slot| slot.borrow_mut().as_mut().map(work))
+    let mut guard = CURRENT.lock().ok()?;
+    guard.as_mut().map(|shared| work(&mut shared.0))
 }
 
 /// Runs the callbacks the managed side handed over, if any were stored for this kind.
@@ -81,9 +86,9 @@ fn on_web_message(message: &str) {
     if let Ok(guard) = CALLBACKS.lock() {
         if let Some(callbacks) = guard.as_ref() {
             if let Some(callback) = callbacks.web_message {
-                if let Ok(text) = std::ffi::CString::new(message.as_bytes()) {
-                    callback(text.as_ptr());
-                }
+                // The managed delegate reads this as UTF-16, which is what CharSet.Auto means here.
+                let units: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+                callback(units.as_ptr() as *const c_char);
             }
         }
     }
@@ -349,14 +354,14 @@ pub fn create(params: &PhotinoInitParams) -> bool {
             return false;
         };
 
-        CURRENT.with(|slot| {
-            *slot.borrow_mut() = Some(Window {
+        if let Ok(mut slot) = CURRENT.lock() {
+            *slot = Some(Shared(Window {
                 hwnd,
                 webview: None,
                 controller: None,
                 title,
-            })
-        });
+            }));
+        }
 
         attach_webview(params, hwnd);
     }
@@ -408,6 +413,7 @@ pub fn navigate_to_string(content: &str) {
 }
 
 pub fn send_web_message(message: &str) {
+    trace(&format!("send entry: {}", &message[..message.len().min(40)]));
     with(|window| {
         // SAFETY: the WebView2 call is made on the thread that owns the window.
         unsafe {
@@ -441,6 +447,7 @@ pub fn execute_script(script: &str) -> bool {
 }
 
 pub fn invoke(action: Action) {
+    trace("invoke entry");
     // On the window's own thread the work is simply done; from another thread it is posted and
     // waited for, which is also what keeps the caller's delegate alive while it runs.
     with(|window| {
