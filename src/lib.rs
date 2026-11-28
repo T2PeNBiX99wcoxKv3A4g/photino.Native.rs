@@ -6,16 +6,17 @@
 
 #[cfg(target_os = "linux")]
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void, CStr};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 
 pub type ClosingCallback = extern "C" fn() -> u8;
 pub type VoidCallback = extern "C" fn();
 pub type SizeCallback = extern "C" fn(c_int, c_int);
 pub type MessageCallback = extern "C" fn(*const c_char);
-pub type PopupCallback = extern "C" fn(*const c_char, *const c_char, c_int, c_int, c_int, c_int) -> u8;
+pub type PopupCallback =
+    extern "C" fn(*const c_char, *const c_char, c_int, c_int, c_int, c_int) -> u8;
 pub type Action = extern "C" fn();
 pub type MonitorsCallback = extern "C" fn(*const Monitor) -> c_int;
 
@@ -50,7 +51,8 @@ pub type ResourceRequestCallback = extern "C" fn(
 
 /// The handler set with `Photino_SetResourceHandler`, if any. Used in preference to the per-window
 /// `custom_scheme_handler` the constructor carries.
-pub static RESOURCE_HANDLER: std::sync::Mutex<Option<ResourceRequestCallback>> = std::sync::Mutex::new(None);
+pub static RESOURCE_HANDLER: std::sync::Mutex<Option<ResourceRequestCallback>> =
+    std::sync::Mutex::new(None);
 
 pub fn resource_handler() -> Option<ResourceRequestCallback> {
     RESOURCE_HANDLER.lock().ok().and_then(|slot| *slot)
@@ -117,7 +119,11 @@ fn text(value: *const c_char) -> Option<String> {
     }
 
     // SAFETY: the managed side always passes a NUL-terminated UTF-8 string.
-    Some(unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Everything the constructor was told, for the getters the managed side may call later.
@@ -197,12 +203,42 @@ mod platform {
         pub title: String,
     }
 
+    /// The callbacks the managed side hands over. They are copied out before each call, so a handler
+    /// that replaces one cannot panic on a borrow that is still alive.
+    #[derive(Clone, Copy, Default)]
+    struct Callbacks {
+        closing: Option<ClosingCallback>,
+        focus_in: Option<VoidCallback>,
+        focus_out: Option<VoidCallback>,
+        resized: Option<SizeCallback>,
+        moved: Option<SizeCallback>,
+        maximized: Option<VoidCallback>,
+        restored: Option<VoidCallback>,
+        minimized: Option<VoidCallback>,
+        web_message: Option<MessageCallback>,
+    }
+
     thread_local! {
         static CURRENT: RefCell<Option<Window>> = const { RefCell::new(None) };
+        static CALLBACKS: RefCell<Callbacks> = RefCell::new(Callbacks::default());
+
+        /// The maximized and minimized state the last change reported, per window.
+        static STATE: RefCell<(bool, bool)> = const { RefCell::new((false, false)) };
+
+        /// Whether the web view may open its own context menu.
+        static CONTEXT_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
         CURRENT.with(|slot| slot.borrow().as_ref().map(work))
+    }
+
+    fn callbacks() -> Callbacks {
+        CALLBACKS.with(|slot| *slot.borrow())
+    }
+
+    fn update(change: impl FnOnce(&mut Callbacks)) {
+        CALLBACKS.with(|slot| change(&mut slot.borrow_mut()));
     }
 
     pub fn create(params: &PhotinoInitParams) -> bool {
@@ -261,20 +297,29 @@ mod platform {
         );
         manager.add_script(&script);
 
-        if let Some(callback) = params.web_message_received_handler {
-            manager.connect_script_message_received(Some("Photinointerop"), move |_, result| {
-                if let Some(value) = result.js_value() {
-                    let text = value.to_str();
-                    if let Ok(message) = CString::new(text.as_bytes()) {
+        // Connected even when the constructor carried no handler: the managed side can replace one
+        // later with Photino_Set…Callback, and the slot is what each event reads.
+        manager.connect_script_message_received(Some("Photinointerop"), |_, result| {
+            if let Some(value) = result.js_value() {
+                let text = value.to_str();
+                if let Ok(message) = CString::new(text.as_bytes()) {
+                    if let Some(callback) = callbacks().web_message {
                         callback(message.as_ptr());
                     }
                 }
-            });
-        }
+            }
+        });
 
         manager.register_script_message_handler("Photinointerop");
 
-        let view: webkit2gtk::WebView = glib::Object::builder().property("user-content-manager", &manager).build();
+        let view: webkit2gtk::WebView = glib::Object::builder()
+            .property("user-content-manager", &manager)
+            .build();
+
+        // The page may draw its own title bar, so the context menu is the only one WebKitGTK still
+        // adds by itself; the flag is read per event, which lets the setting change after creation.
+        view.connect_context_menu(|_, _, _, _| !CONTEXT_MENU.with(|slot| slot.get()));
+        CONTEXT_MENU.with(|slot| slot.set(params.context_menu_enabled != 0));
 
         if let Some(agent) = text(params.user_agent) {
             let settings = webkit2gtk::WebViewExt::settings(&view).expect("webkit settings");
@@ -299,90 +344,99 @@ mod platform {
 
         window.add(&view);
 
-        // Window callbacks, each optional.
-        if let Some(callback) = params.closing_handler {
-            window.connect_delete_event(move |_, _| {
-                // The managed side returns 1 to keep the window open and 0 to let it close.
-                if callback() == 0 {
-                    glib::Propagation::Proceed
-                } else {
-                    glib::Propagation::Stop
-                }
-            });
-        }
+        // The constructor's callbacks land in the slot; the handlers below read it per event, so a
+        // later Photino_Set…Callback replaces one without reconnecting anything.
+        CALLBACKS.with(|slot| {
+            *slot.borrow_mut() = Callbacks {
+                closing: params.closing_handler,
+                focus_in: params.focus_in_handler,
+                focus_out: params.focus_out_handler,
+                resized: params.resized_handler,
+                moved: params.moved_handler,
+                maximized: params.maximized_handler,
+                restored: params.restored_handler,
+                minimized: params.minimized_handler,
+                web_message: params.web_message_received_handler,
+            };
+        });
 
-        if let Some(callback) = params.focus_in_handler {
-            window.connect_focus_in_event(move |_, _| {
+        window.connect_delete_event(|_, _| {
+            // The managed side returns 1 to keep the window open and 0 to let it close.
+            match callbacks().closing {
+                Some(callback) if callback() != 0 => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            }
+        });
+
+        window.connect_focus_in_event(|_, _| {
+            if let Some(callback) = callbacks().focus_in {
                 callback();
-                glib::Propagation::Proceed
-            });
-        }
+            }
 
-        if let Some(callback) = params.focus_out_handler {
-            window.connect_focus_out_event(move |_, _| {
+            glib::Propagation::Proceed
+        });
+
+        window.connect_focus_out_event(|_, _| {
+            if let Some(callback) = callbacks().focus_out {
                 callback();
-                glib::Propagation::Proceed
-            });
-        }
+            }
 
-        if let Some(callback) = params.moved_handler {
-            window.connect_configure_event(move |_, event| {
-                let (x, y) = (event.position().0, event.position().1);
+            glib::Propagation::Proceed
+        });
+
+        window.connect_configure_event(|_, event| {
+            let (x, y) = (event.position().0, event.position().1);
+            let (width, height) = (event.size().0 as i32, event.size().1 as i32);
+            let stored = callbacks();
+
+            if let Some(callback) = stored.moved {
                 callback(x, y);
-                false.into()
-            });
-        }
+            }
 
-        if let Some(callback) = params.resized_handler {
-            window.connect_configure_event(move |_, event| {
-                let (width, height) = (event.size().0 as i32, event.size().1 as i32);
+            if let Some(callback) = stored.resized {
                 callback(width, height);
-                false.into()
+            }
+
+            false.into()
+        });
+
+        window.connect_window_state_event(|_, event| {
+            use gtk::gdk::WindowState;
+
+            let state = event.new_window_state();
+            let now_maximized = state.contains(WindowState::MAXIMIZED);
+            let now_minimized = state.contains(WindowState::ICONIFIED);
+
+            let (was_maximized, was_minimized) = STATE.with(|slot| {
+                std::mem::replace(&mut *slot.borrow_mut(), (now_maximized, now_minimized))
             });
-        }
 
-        let maximized = params.maximized_handler;
-        let restored = params.restored_handler;
-        let minimized = params.minimized_handler;
+            if now_maximized != was_maximized {
+                let callback = if now_maximized {
+                    callbacks().maximized
+                } else {
+                    callbacks().restored
+                };
 
-        if maximized.is_some() || restored.is_some() || minimized.is_some() {
-            let was_maximized = std::cell::Cell::new(false);
-            let was_minimized = std::cell::Cell::new(false);
-
-            window.connect_window_state_event(move |_, event| {
-                use gtk::gdk::WindowState;
-
-                let state = event.new_window_state();
-                let now_maximized = state.contains(WindowState::MAXIMIZED);
-                let now_minimized = state.contains(WindowState::ICONIFIED);
-
-                if now_maximized != was_maximized.get() {
-                    was_maximized.set(now_maximized);
-
-                    if now_maximized {
-                        if let Some(callback) = maximized {
-                            callback();
-                        }
-                    } else if let Some(callback) = restored {
-                        callback();
-                    }
+                if let Some(callback) = callback {
+                    callback();
                 }
+            }
 
-                if now_minimized != was_minimized.get() {
-                    was_minimized.set(now_minimized);
+            if now_minimized != was_minimized {
+                let callback = if now_minimized {
+                    callbacks().minimized
+                } else {
+                    callbacks().restored
+                };
 
-                    if now_minimized {
-                        if let Some(callback) = minimized {
-                            callback();
-                        }
-                    } else if let Some(callback) = restored {
-                        callback();
-                    }
+                if let Some(callback) = callback {
+                    callback();
                 }
+            }
 
-                glib::Propagation::Proceed
-            });
-        }
+            glib::Propagation::Proceed
+        });
 
         if let Some(start_string) = text(params.start_string) {
             view.load_html(&start_string, None);
@@ -439,13 +493,23 @@ mod platform {
         let escaped = serde_escape(message);
         let script = format!("__dispatchMessageCallback(\"{escaped}\")");
         with(|window| {
-            webkit2gtk::WebViewExt::run_javascript(&window.view, &script, None::<&gtk::gio::Cancellable>, |_| {});
+            webkit2gtk::WebViewExt::run_javascript(
+                &window.view,
+                &script,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
         });
     }
 
     pub fn execute_script(script: &str) -> bool {
         match with(|window| {
-            webkit2gtk::WebViewExt::run_javascript(&window.view, script, None::<&gtk::gio::Cancellable>, |_| {});
+            webkit2gtk::WebViewExt::run_javascript(
+                &window.view,
+                script,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
         }) {
             Some(()) => true,
             None => false,
@@ -603,7 +667,8 @@ mod platform {
     }
 
     pub fn get_zoom() -> c_int {
-        with(|window| (webkit2gtk::WebViewExt::zoom_level(&window.view) * 100.0) as c_int).unwrap_or(100)
+        with(|window| (webkit2gtk::WebViewExt::zoom_level(&window.view) * 100.0) as c_int)
+            .unwrap_or(100)
     }
 
     pub fn handle() -> *mut c_void {
@@ -658,16 +723,100 @@ mod platform {
         }
     }
 
-    pub fn start_dragging() {
+    pub fn clear_browser_autofill() {
+    // WebKitGTK keeps its form data in the web context; there is no per-view switch, and the managed
+    // side only asks on Windows.
+}
+
+pub fn start_dragging() {
         with(|window| {
-            if let Some(gdk_window) = window.window.window() {
-                gdk_window.begin_move_drag(1, 0, 0, 0);
-            }
+            let (x, y, time) = pointer();
+            window.window.begin_move_drag(1, x, y, time);
         });
     }
 
-    pub fn set_context_menu(_enabled: bool) {
-        // WebKitGTK has no per-view switch for its context menu; the managed side rarely asks.
+    pub fn start_resizing(hit_test: c_int) {
+        let Some(edge) = resize_edge(hit_test) else {
+            return;
+        };
+
+        with(|window| {
+            let (x, y, time) = pointer();
+            window.window.begin_resize_drag(edge, 1, x, y, time);
+        });
+    }
+
+    /// The edge each `PhotinoWindowHitTestCode` asks for, in the order the managed enum declares it.
+    fn resize_edge(hit_test: c_int) -> Option<gtk::gdk::WindowEdge> {
+        use gtk::gdk::WindowEdge;
+
+        Some(match hit_test {
+            0 => WindowEdge::West,
+            1 => WindowEdge::East,
+            2 => WindowEdge::North,
+            3 => WindowEdge::South,
+            4 => WindowEdge::NorthWest,
+            5 => WindowEdge::NorthEast,
+            6 => WindowEdge::SouthWest,
+            7 => WindowEdge::SouthEast,
+            _ => return None,
+        })
+    }
+
+    /// The pointer in root coordinates, and the event time the compositor expects. The position only
+    /// matters on X11: Wayland turns the request into a grab and ignores the coordinates.
+    fn pointer() -> (i32, i32, u32) {
+        let (x, y) = gtk::gdk::Display::default()
+            .and_then(|display| display.default_seat())
+            .and_then(|seat| seat.pointer())
+            .map(|device| device.position())
+            .map(|(_, x, y)| (x, y))
+            .unwrap_or((0, 0));
+
+        // Zero is "now", which is what the compositor takes when there is no event behind the call.
+        let time = unsafe { gtk::ffi::gtk_get_current_event_time() };
+
+        (x, y, time)
+    }
+
+    pub fn set_context_menu(enabled: bool) {
+        CONTEXT_MENU.with(|slot| slot.set(enabled));
+    }
+
+    pub fn set_closing_callback(callback: Option<ClosingCallback>) {
+        update(|callbacks| callbacks.closing = callback);
+    }
+
+    pub fn set_focus_in_callback(callback: Option<VoidCallback>) {
+        update(|callbacks| callbacks.focus_in = callback);
+    }
+
+    pub fn set_focus_out_callback(callback: Option<VoidCallback>) {
+        update(|callbacks| callbacks.focus_out = callback);
+    }
+
+    pub fn set_moved_callback(callback: Option<SizeCallback>) {
+        update(|callbacks| callbacks.moved = callback);
+    }
+
+    pub fn set_resized_callback(callback: Option<SizeCallback>) {
+        update(|callbacks| callbacks.resized = callback);
+    }
+
+    pub fn set_maximized_callback(callback: Option<VoidCallback>) {
+        update(|callbacks| callbacks.maximized = callback);
+    }
+
+    pub fn set_restored_callback(callback: Option<VoidCallback>) {
+        update(|callbacks| callbacks.restored = callback);
+    }
+
+    pub fn set_minimized_callback(callback: Option<VoidCallback>) {
+        update(|callbacks| callbacks.minimized = callback);
+    }
+
+    pub fn set_web_message_callback(callback: Option<MessageCallback>) {
+        update(|callbacks| callbacks.web_message = callback);
     }
 
     pub fn set_dev_tools(enabled: bool) {
@@ -744,17 +893,42 @@ mod platform {
         multi_select: bool,
         filters: &[*const c_char],
     ) -> Vec<String> {
-        chooser(title, default_path, gtk::FileChooserAction::Open, "_Open", filters, multi_select)
+        chooser(
+            title,
+            default_path,
+            gtk::FileChooserAction::Open,
+            "_Open",
+            filters,
+            multi_select,
+        )
     }
 
     pub fn show_open_folder(title: &str, default_path: &str, multi_select: bool) -> Vec<String> {
-        chooser(title, default_path, gtk::FileChooserAction::SelectFolder, "_Select", &[], multi_select)
+        chooser(
+            title,
+            default_path,
+            gtk::FileChooserAction::SelectFolder,
+            "_Select",
+            &[],
+            multi_select,
+        )
     }
 
-    pub fn show_save_file(title: &str, default_path: &str, filters: &[*const c_char]) -> Option<String> {
-        chooser(title, default_path, gtk::FileChooserAction::Save, "_Save", filters, false)
-            .into_iter()
-            .next()
+    pub fn show_save_file(
+        title: &str,
+        default_path: &str,
+        filters: &[*const c_char],
+    ) -> Option<String> {
+        chooser(
+            title,
+            default_path,
+            gtk::FileChooserAction::Save,
+            "_Save",
+            filters,
+            false,
+        )
+        .into_iter()
+        .next()
     }
 
     /// The values are the ones in the Photino header: Cancel is -1 and the rest count up from zero.
@@ -831,7 +1005,9 @@ mod platform {
     /// Moves the window to the middle of the monitor it is on.
     pub fn center() {
         with(|window| {
-            let Some(display) = gtk::prelude::GtkWindowExt::screen(&window.window).map(|screen| screen.display()) else {
+            let Some(display) =
+                gtk::prelude::GtkWindowExt::screen(&window.window).map(|screen| screen.display())
+            else {
                 return;
             };
 
@@ -902,7 +1078,10 @@ mod platform {
                 };
 
                 let uri = request.uri().unwrap_or_default();
-                let method = request.http_method().map(|method| method.to_string()).unwrap_or_else(|| "GET".into());
+                let method = request
+                    .http_method()
+                    .map(|method| method.to_string())
+                    .unwrap_or_else(|| "GET".into());
 
                 // A body is only there for methods that carry one; reading the whole stream is what
                 // the ABI expects, and it is small for the calls an interface makes.
@@ -912,7 +1091,9 @@ mod platform {
                         let mut chunk = [0u8; 8192];
 
                         loop {
-                            let read = stream.read(&mut chunk, None::<&gtk::gio::Cancellable>).unwrap_or(0);
+                            let read = stream
+                                .read(&mut chunk, None::<&gtk::gio::Cancellable>)
+                                .unwrap_or(0);
 
                             if read <= 0 {
                                 break;
@@ -955,13 +1136,19 @@ mod platform {
                         Vec::new()
                     } else {
                         // SAFETY: body points to body_length bytes owned by the caller until we free it.
-                        std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+                        std::slice::from_raw_parts(
+                            record.body.cast::<u8>(),
+                            record.body_length as usize,
+                        )
+                        .to_vec()
                     };
 
                     let content_type = if record.content_type.is_null() {
                         "application/octet-stream".to_string()
                     } else {
-                        CStr::from_ptr(record.content_type).to_string_lossy().into_owned()
+                        CStr::from_ptr(record.content_type)
+                            .to_string_lossy()
+                            .into_owned()
                     };
 
                     (record.status_code, content_type, body_bytes)
@@ -976,7 +1163,8 @@ mod platform {
                     libc::free(answer as *mut c_void);
                 }
 
-                let stream = gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&body_bytes));
+                let stream =
+                    gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&body_bytes));
                 let response = URISchemeResponse::new(&stream, body_bytes.len() as i64);
 
                 response.set_content_type(&content_type);

@@ -1,7 +1,6 @@
 // Derived from Photino.Native (https://github.com/tryphotino/photino.Native),
 // licensed under the Apache License, Version 2.0. Rewritten in Rust; see NOTICE.
 
-
 use super::*;
 #[cfg(not(windows))]
 use std::ffi::CString;
@@ -93,13 +92,29 @@ mod unsupported {
     pub fn show_open_folder(_title: &str, _default_path: &str, _multi_select: bool) -> Vec<String> {
         Vec::new()
     }
-    pub fn show_save_file(_title: &str, _default_path: &str, _filters: &[*const c_char]) -> Option<String> {
+    pub fn show_save_file(
+        _title: &str,
+        _default_path: &str,
+        _filters: &[*const c_char],
+    ) -> Option<String> {
         None
     }
     pub fn show_message(_title: &str, _text: &str, _buttons: c_int, _icon: c_int) -> c_int {
         -1
     }
     pub fn show_notification(_title: &str, _body: &str) {}
+
+    pub fn set_closing_callback(_callback: Option<ClosingCallback>) {}
+    pub fn set_focus_in_callback(_callback: Option<VoidCallback>) {}
+    pub fn set_focus_out_callback(_callback: Option<VoidCallback>) {}
+    pub fn set_moved_callback(_callback: Option<SizeCallback>) {}
+    pub fn set_resized_callback(_callback: Option<SizeCallback>) {}
+    pub fn set_maximized_callback(_callback: Option<VoidCallback>) {}
+    pub fn set_restored_callback(_callback: Option<VoidCallback>) {}
+    pub fn set_minimized_callback(_callback: Option<VoidCallback>) {}
+    pub fn set_web_message_callback(_callback: Option<MessageCallback>) {}
+
+    pub fn clear_browser_autofill() {}
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -177,7 +192,11 @@ pub extern "C" fn Photino_getHwnd_win32(_instance: *mut c_void) -> *mut c_void {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_setWebView2RuntimePath_win32(_instance: *mut c_void, _path: *const c_char) {}
+pub extern "C" fn Photino_setWebView2RuntimePath_win32(
+    _instance: *mut c_void,
+    _path: *const c_char,
+) {
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_register_mac() {}
@@ -198,7 +217,9 @@ pub extern "C" fn Photino_Center(_instance: *mut c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_ClearBrowserAutoFill(_instance: *mut c_void) {}
+pub extern "C" fn Photino_ClearBrowserAutoFill(_instance: *mut c_void) {
+    host::clear_browser_autofill();
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_Focus(_instance: *mut c_void) {
@@ -408,7 +429,10 @@ pub extern "C" fn Photino_GetScreenDpi(_instance: *mut c_void) -> u32 {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetAllMonitors(_instance: *mut c_void, callback: Option<MonitorsCallback>) {
+pub extern "C" fn Photino_GetAllMonitors(
+    _instance: *mut c_void,
+    callback: Option<MonitorsCallback>,
+) {
     if let Some(callback) = callback {
         host::monitors(callback);
     }
@@ -420,10 +444,16 @@ pub extern "C" fn Photino_StartDragging(_instance: *mut c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_StartResizing(_instance: *mut c_void, _hit_test: c_int) {}
+pub extern "C" fn Photino_StartResizing(_instance: *mut c_void, hit_test: c_int) {
+    host::start_resizing(hit_test);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_ShowNotification(_instance: *mut c_void, title: *const c_char, body: *const c_char) {
+pub extern "C" fn Photino_ShowNotification(
+    _instance: *mut c_void,
+    title: *const c_char,
+    body: *const c_char,
+) {
     host::show_notification(&string(title), &string(body));
 }
 
@@ -434,7 +464,10 @@ pub extern "C" fn Photino_GetNotificationsEnabled(_instance: *mut c_void, enable
 
 #[no_mangle]
 pub extern "C" fn Photino_GetGrantBrowserPermissions(_instance: *mut c_void, enabled: *mut u8) {
-    flag(setting(|settings| settings.grant_browser_permissions), enabled);
+    flag(
+        setting(|settings| settings.grant_browser_permissions),
+        enabled,
+    );
 }
 
 #[no_mangle]
@@ -453,7 +486,10 @@ pub extern "C" fn Photino_GetWebSecurityEnabled(_instance: *mut c_void, enabled:
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetJavascriptClipboardAccessEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetJavascriptClipboardAccessEnabled(
+    _instance: *mut c_void,
+    enabled: *mut u8,
+) {
     flag(setting(|settings| settings.javascript_clipboard), enabled);
 }
 
@@ -468,13 +504,23 @@ pub extern "C" fn Photino_GetSmoothScrollingEnabled(_instance: *mut c_void, enab
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetIgnoreCertificateErrorsEnabled(_instance: *mut c_void, enabled: *mut u8) {
-    flag(setting(|settings| settings.ignore_certificate_errors), enabled);
+pub extern "C" fn Photino_GetIgnoreCertificateErrorsEnabled(
+    _instance: *mut c_void,
+    enabled: *mut u8,
+) {
+    flag(
+        setting(|settings| settings.ignore_certificate_errors),
+        enabled,
+    );
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_GetUserAgent(_instance: *mut c_void) -> *mut c_char {
-    to_c(settings().map(|settings| settings.user_agent).unwrap_or_default())
+    to_c(
+        settings()
+            .map(|settings| settings.user_agent)
+            .unwrap_or_default(),
+    )
 }
 
 #[no_mangle]
@@ -490,31 +536,73 @@ pub extern "C" fn Photino_SetResourceHandler(handler: Option<ResourceRequestCall
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetClosingCallback(_instance: *mut c_void, _callback: Option<ClosingCallback>) {}
+pub extern "C" fn Photino_SetClosingCallback(
+    _instance: *mut c_void,
+    callback: Option<ClosingCallback>,
+) {
+    host::set_closing_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetFocusInCallback(_instance: *mut c_void, _callback: Option<VoidCallback>) {}
+pub extern "C" fn Photino_SetFocusInCallback(
+    _instance: *mut c_void,
+    callback: Option<VoidCallback>,
+) {
+    host::set_focus_in_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetFocusOutCallback(_instance: *mut c_void, _callback: Option<VoidCallback>) {}
+pub extern "C" fn Photino_SetFocusOutCallback(
+    _instance: *mut c_void,
+    callback: Option<VoidCallback>,
+) {
+    host::set_focus_out_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMovedCallback(_instance: *mut c_void, _callback: Option<SizeCallback>) {}
+pub extern "C" fn Photino_SetMovedCallback(_instance: *mut c_void, callback: Option<SizeCallback>) {
+    host::set_moved_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetResizedCallback(_instance: *mut c_void, _callback: Option<SizeCallback>) {}
+pub extern "C" fn Photino_SetResizedCallback(
+    _instance: *mut c_void,
+    callback: Option<SizeCallback>,
+) {
+    host::set_resized_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMaximizedCallback(_instance: *mut c_void, _callback: Option<VoidCallback>) {}
+pub extern "C" fn Photino_SetMaximizedCallback(
+    _instance: *mut c_void,
+    callback: Option<VoidCallback>,
+) {
+    host::set_maximized_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetRestoredCallback(_instance: *mut c_void, _callback: Option<VoidCallback>) {}
+pub extern "C" fn Photino_SetRestoredCallback(
+    _instance: *mut c_void,
+    callback: Option<VoidCallback>,
+) {
+    host::set_restored_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMinimizedCallback(_instance: *mut c_void, _callback: Option<VoidCallback>) {}
+pub extern "C" fn Photino_SetMinimizedCallback(
+    _instance: *mut c_void,
+    callback: Option<VoidCallback>,
+) {
+    host::set_minimized_callback(callback);
+}
 
 #[no_mangle]
-pub extern "C" fn Photino_SetWebMessageReceivedCallback(_instance: *mut c_void, _callback: Option<MessageCallback>) {}
+pub extern "C" fn Photino_SetWebMessageReceivedCallback(
+    _instance: *mut c_void,
+    callback: Option<MessageCallback>,
+) {
+    host::set_web_message_callback(callback);
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowOpenFile(
@@ -527,7 +615,12 @@ pub extern "C" fn Photino_ShowOpenFile(
     result_count: *mut c_int,
 ) -> *mut *mut c_char {
     let filters = filter_list(filters, filter_count);
-    let paths = host::show_open_file(&string(title), &string(default_path), multi_select != 0, &filters);
+    let paths = host::show_open_file(
+        &string(title),
+        &string(default_path),
+        multi_select != 0,
+        &filters,
+    );
     to_c_array(paths, result_count)
 }
 
@@ -582,7 +675,8 @@ fn flag(value: bool, out: *mut u8) {
 }
 
 /// The filter strings the managed side builds, borrowed for the length of the call.
-fn filter_list(filters: *mut *const c_char, count: c_int) -> Vec<*const c_char> {    if filters.is_null() || count <= 0 {
+fn filter_list(filters: *mut *const c_char, count: c_int) -> Vec<*const c_char> {
+    if filters.is_null() || count <= 0 {
         return Vec::new();
     }
 

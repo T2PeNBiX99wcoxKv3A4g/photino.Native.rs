@@ -1,6 +1,6 @@
 // macOS backend: an NSWindow and a WKWebView behind the same ABI as the other platforms.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_int;
 use std::sync::Mutex;
 
@@ -8,15 +8,14 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSFloatingWindowLevel, NSNormalWindowLevel,
-    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSEvent,
+    NSFloatingWindowLevel, NSModalResponse, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
+    NSSavePanel, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSData, NSDictionary, NSHTTPURLResponse, NSNotification, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger, NSURL, NSURLRequest, NSCopying,
+    ns_string, NSArray, NSCopying, NSData, NSDictionary, NSHTTPURLResponse, NSNotification,
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger, NSURLRequest, NSURL,
 };
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
@@ -26,13 +25,15 @@ use objc2_web_kit::{
 
 use crate::*;
 
-
 struct Callbacks {
     closing: Option<ClosingCallback>,
     focus_in: Option<VoidCallback>,
     focus_out: Option<VoidCallback>,
     resized: Option<SizeCallback>,
     moved: Option<SizeCallback>,
+    maximized: Option<VoidCallback>,
+    restored: Option<VoidCallback>,
+    minimized: Option<VoidCallback>,
     web_message: Option<MessageCallback>,
 }
 
@@ -95,7 +96,9 @@ fn escape(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            character if (character as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", character as u32)),
+            character if (character as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", character as u32))
+            }
             character => out.push(character),
         }
     }
@@ -128,7 +131,11 @@ define_class!(
 
     unsafe impl WKScriptMessageHandler for MessageHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        unsafe fn received(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+        unsafe fn received(
+            &self,
+            _controller: &WKUserContentController,
+            message: &WKScriptMessage,
+        ) {
             let body = message.body();
 
             if let Ok(text) = body.downcast::<NSString>() {
@@ -145,7 +152,6 @@ impl MessageHandler {
         unsafe { msg_send![this, init] }
     }
 }
-
 
 /// The handler the constructor carried, for callers that have not switched to the process-wide one.
 static LEGACY_RESOURCE: Mutex<Option<ResourceCallback>> = Mutex::new(None);
@@ -197,7 +203,10 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
             .and_then(|url| url.absoluteString())
             .map(|url| url.to_string())
             .unwrap_or_default();
-        let method = request.HTTPMethod().map(|method| method.to_string()).unwrap_or_else(|| "GET".to_string());
+        let method = request
+            .HTTPMethod()
+            .map(|method| method.to_string())
+            .unwrap_or_else(|| "GET".to_string());
 
         let header_text = match request.allHTTPHeaderFields() {
             Some(fields) => {
@@ -212,7 +221,10 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
             None => String::new(),
         };
 
-        let body = request.HTTPBody().map(|data| data.to_vec()).unwrap_or_default();
+        let body = request
+            .HTTPBody()
+            .map(|data| data.to_vec())
+            .unwrap_or_default();
 
         let url_c = std::ffi::CString::new(url).unwrap_or_default();
         let method_c = std::ffi::CString::new(method).unwrap_or_default();
@@ -243,22 +255,31 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
             let body_bytes: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
                 Vec::new()
             } else {
-                std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+                std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize)
+                    .to_vec()
             };
 
             let content_type = if record.content_type.is_null() {
                 "application/octet-stream".to_string()
             } else {
-                std::ffi::CStr::from_ptr(record.content_type).to_string_lossy().into_owned()
+                std::ffi::CStr::from_ptr(record.content_type)
+                    .to_string_lossy()
+                    .into_owned()
             };
 
             let extra_headers = if record.headers.is_null() {
                 String::new()
             } else {
-                std::ffi::CStr::from_ptr(record.headers).to_string_lossy().into_owned()
+                std::ffi::CStr::from_ptr(record.headers)
+                    .to_string_lossy()
+                    .into_owned()
             };
 
-            let status = if record.status_code > 0 { record.status_code as isize } else { 200 };
+            let status = if record.status_code > 0 {
+                record.status_code as isize
+            } else {
+                200
+            };
 
             (status, content_type, extra_headers, body_bytes)
         };
@@ -272,7 +293,10 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
             libc::free(answer as *mut c_void);
         }
 
-        let mut names = vec![NSString::from_str("Content-Type"), NSString::from_str("Content-Length")];
+        let mut names = vec![
+            NSString::from_str("Content-Type"),
+            NSString::from_str("Content-Length"),
+        ];
         let mut values = vec![
             NSString::from_str(&content_type),
             NSString::from_str(&body_bytes.len().to_string()),
@@ -347,22 +371,66 @@ define_class!(
 
         #[unsafe(method(windowDidResize:))]
         fn did_resize(&self, notification: &NSNotification) {
-            let Some(window) = notification.object().and_then(|object| object.downcast::<NSWindow>().ok()) else {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
                 return;
             };
 
             let size = window.contentRectForFrameRect(window.frame()).size;
 
             if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.resized) {
-                    callback(size.width as c_int, size.height as c_int);
+                if let Some(callbacks) = guard.as_ref() {
+                    if let Some(callback) = callbacks.resized {
+                        callback(size.width as c_int, size.height as c_int);
+                    }
+                }
+            }
+
+            // AppKit has no "maximize", only zoom, so a change in that state is what the maximized
+            // and restored callbacks report.
+            let zoomed = window.isZoomed();
+
+            if ZOOMED.with(|slot| slot.replace(zoomed)) != zoomed {
+                let name: fn(&Callbacks) -> Option<VoidCallback> = if zoomed {
+                    |callbacks| callbacks.maximized
+                } else {
+                    |callbacks| callbacks.restored
+                };
+
+                if let Ok(guard) = CALLBACKS.lock() {
+                    if let Some(Some(callback)) = guard.as_ref().map(name) {
+                        callback();
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn did_miniaturize(&self, _notification: &NSNotification) {
+            if let Ok(guard) = CALLBACKS.lock() {
+                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.minimized) {
+                    callback();
+                }
+            }
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn did_deminiaturize(&self, _notification: &NSNotification) {
+            if let Ok(guard) = CALLBACKS.lock() {
+                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.restored) {
+                    callback();
                 }
             }
         }
 
         #[unsafe(method(windowDidMove:))]
         fn did_move(&self, notification: &NSNotification) {
-            let Some(window) = notification.object().and_then(|object| object.downcast::<NSWindow>().ok()) else {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
                 return;
             };
 
@@ -412,12 +480,20 @@ impl WindowDelegate {
 thread_local! {
     static DELEGATES: RefCell<Vec<Retained<WindowDelegate>>> = const { RefCell::new(Vec::new()) };
     static HANDLERS: RefCell<Vec<Retained<MessageHandler>>> = const { RefCell::new(Vec::new()) };
+
+    /// The zoomed (maximized) state the delegate last reported.
+    static ZOOMED: Cell<bool> = const { Cell::new(false) };
+
+    /// Whether the page may open its own context menu.
+    static CONTEXT_MENU: Cell<bool> = const { Cell::new(true) };
 }
 
 /// The height of the main screen, so the top-left coordinates the managed side uses can be turned
 /// into the bottom-left ones Cocoa works in.
 fn screen_height(mtm: MainThreadMarker) -> f64 {
-    NSScreen::mainScreen(mtm).map(|screen| screen.frame().size.height).unwrap_or(0.0)
+    NSScreen::mainScreen(mtm)
+        .map(|screen| screen.frame().size.height)
+        .unwrap_or(0.0)
 }
 
 fn window_position(window: &NSWindow) -> (c_int, c_int) {
@@ -457,13 +533,24 @@ pub fn create(params: &PhotinoInitParams) -> bool {
             focus_out: params.focus_out_handler,
             resized: params.resized_handler,
             moved: params.moved_handler,
+            maximized: params.maximized_handler,
+            restored: params.restored_handler,
+            minimized: params.minimized_handler,
             web_message: params.web_message_received_handler,
         });
     }
 
     let title = text(params.title).unwrap_or_else(|| "Photino".into());
-    let width = if params.use_os_default_size != 0 { 800.0 } else { params.width.max(1) as f64 };
-    let height = if params.use_os_default_size != 0 { 600.0 } else { params.height.max(1) as f64 };
+    let width = if params.use_os_default_size != 0 {
+        800.0
+    } else {
+        params.width.max(1) as f64
+    };
+    let height = if params.use_os_default_size != 0 {
+        600.0
+    } else {
+        params.height.max(1) as f64
+    };
     let left = params.left as f64;
     let top = params.top as f64;
 
@@ -483,16 +570,26 @@ pub fn create(params: &PhotinoInitParams) -> bool {
 
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&title));
-    window.setLevel(if params.topmost != 0 { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+    window.setLevel(if params.topmost != 0 {
+        NSFloatingWindowLevel
+    } else {
+        NSNormalWindowLevel
+    });
 
     if params.min_width > 0 || params.min_height > 0 {
         MINIMUM.with(|slot| slot.set((params.min_width.max(0), params.min_height.max(0))));
-        window.setContentMinSize(NSSize::new(params.min_width.max(0) as f64, params.min_height.max(0) as f64));
+        window.setContentMinSize(NSSize::new(
+            params.min_width.max(0) as f64,
+            params.min_height.max(0) as f64,
+        ));
     }
 
     if params.max_width > 0 || params.max_height > 0 {
         MAXIMUM.with(|slot| slot.set((params.max_width.max(0), params.max_height.max(0))));
-        window.setContentMaxSize(NSSize::new(params.max_width.max(0) as f64, params.max_height.max(0) as f64));
+        window.setContentMaxSize(NSSize::new(
+            params.max_width.max(0) as f64,
+            params.max_height.max(0) as f64,
+        ));
     }
 
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
@@ -503,7 +600,11 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         *slot = params.custom_scheme_handler;
     }
 
-    for name in params.custom_scheme_names.iter().filter(|name| !name.is_null()) {
+    for name in params
+        .custom_scheme_names
+        .iter()
+        .filter(|name| !name.is_null())
+    {
         let scheme = text(*name).unwrap_or_default();
         let scheme_handler = SchemeHandler::new(mtm);
 
@@ -519,7 +620,12 @@ pub fn create(params: &PhotinoInitParams) -> bool {
     let controller = unsafe { WKUserContentController::new(mtm) };
     let handler = MessageHandler::new(mtm);
 
-    unsafe { controller.addScriptMessageHandler_name(ProtocolObject::from_ref(&*handler), ns_string!("external")) };
+    unsafe {
+        controller.addScriptMessageHandler_name(
+            ProtocolObject::from_ref(&*handler),
+            ns_string!("external"),
+        )
+    };
 
     let script = unsafe {
         WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
@@ -531,10 +637,43 @@ pub fn create(params: &PhotinoInitParams) -> bool {
     };
 
     unsafe { controller.addUserScript(&script) };
+
+    // The interface may draw its own title bar, so a context menu WebKit adds by itself is the one
+    // thing the page cannot suppress. The listener is installed once and reads a flag, so the
+    // managed side can change it later without another load.
+    CONTEXT_MENU.with(|slot| slot.set(params.context_menu_enabled != 0));
+
+    let menu = format!(
+        "window.__photinoContextMenu = {};document.addEventListener('contextmenu', function (event) {{\
+         if (!window.__photinoContextMenu) event.preventDefault(); }}, true);",
+        params.context_menu_enabled != 0
+    );
+
+    let menu_script = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(&menu),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        )
+    };
+
+    unsafe { controller.addUserScript(&menu_script) };
     unsafe { configuration.setUserContentController(&controller) };
 
+    if params.dev_tools_enabled == 0 {
+        // SAFETY: WKPreferences exposes this setter on every macOS this ships to; the bindings
+        // leave it out, so the selector is sent directly.
+        unsafe {
+            let preferences = configuration.preferences();
+            let _: () = msg_send![&preferences, setDeveloperExtrasEnabled: false];
+        }
+    }
+
     let frame = window.contentRectForFrameRect(window.frame());
-    let webview = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration) };
+    let webview = unsafe {
+        WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration)
+    };
 
     webview.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -649,7 +788,12 @@ pub fn send_web_message(message: &str) {
     if on_main_thread() {
         if let Some(webview) = webview() {
             // SAFETY: evaluating on the main thread, where the web view lives.
-            unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(&dispatch(message)), None) };
+            unsafe {
+                webview.evaluateJavaScript_completionHandler(
+                    &NSString::from_str(&dispatch(message)),
+                    None,
+                )
+            };
         }
         return;
     }
@@ -660,7 +804,9 @@ pub fn send_web_message(message: &str) {
     dispatch2::DispatchQueue::main().exec_async(move || {
         if let Some(webview) = webview() {
             // SAFETY: this runs on the main thread.
-            unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+            unsafe {
+                webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None)
+            };
         }
     });
 }
@@ -774,12 +920,18 @@ pub fn get_resizable() -> bool {
 
 pub fn set_topmost(topmost: bool) {
     if let Some(window) = window() {
-        window.setLevel(if topmost { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+        window.setLevel(if topmost {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        });
     }
 }
 
 pub fn get_topmost() -> bool {
-    window().map(|window| window.level() == NSFloatingWindowLevel).unwrap_or(false)
+    window()
+        .map(|window| window.level() == NSFloatingWindowLevel)
+        .unwrap_or(false)
 }
 
 pub fn set_minimized(minimized: bool) {
@@ -795,7 +947,9 @@ pub fn set_minimized(minimized: bool) {
 }
 
 pub fn get_minimized() -> bool {
-    window().map(|window| window.isMiniaturized()).unwrap_or(false)
+    window()
+        .map(|window| window.isMiniaturized())
+        .unwrap_or(false)
 }
 
 pub fn set_maximized(maximized: bool) {
@@ -881,7 +1035,9 @@ pub fn handle() -> *mut c_void {
 }
 
 pub fn screen_dpi() -> u32 {
-    window().map(|window| (window.backingScaleFactor() * 96.0) as u32).unwrap_or(96)
+    window()
+        .map(|window| (window.backingScaleFactor() * 96.0) as u32)
+        .unwrap_or(96)
 }
 
 pub fn set_icon_file(_path: &str) {
@@ -903,17 +1059,84 @@ pub fn set_transparent(transparent: bool) {
     if let Some(webview) = webview() {
         // SAFETY: `drawsBackground` is what WKWebView has instead of a public property.
         let key = NSString::from_str("drawsBackground");
-        let value: Retained<NSObject> = unsafe { msg_send![objc2::class!(NSNumber), numberWithBool: !transparent] };
+        let value: Retained<NSObject> =
+            unsafe { msg_send![objc2::class!(NSNumber), numberWithBool: !transparent] };
         let _: () = unsafe { msg_send![&*webview, setValue: &*value, forKey: &*key] };
     }
 }
 
-pub fn set_context_menu(_enabled: bool) {
-    // WKWebView has no per-view switch for its context menu.
+pub fn set_context_menu(enabled: bool) {
+    CONTEXT_MENU.with(|slot| slot.set(enabled));
+
+    // The listener installed at document start reads this flag; setting it here makes the change
+    // take effect on the page that is already loaded.
+    if let Some(view) = webview() {
+        let script = format!("window.__photinoContextMenu = {enabled}");
+        // SAFETY: evaluating a script the web view copies.
+        unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+    }
 }
 
-pub fn set_dev_tools(_enabled: bool) {
-    // The inspector is a build-time matter on macOS.
+pub fn set_dev_tools(enabled: bool) {
+    let Some(view) = webview() else {
+        return;
+    };
+
+    // SAFETY: the same setter create() uses; the bindings leave it out, so the selector is sent
+    // directly.
+    unsafe {
+        let preferences = view.configuration().preferences();
+        let _: () = msg_send![&*preferences, setDeveloperExtrasEnabled: enabled];
+    }
+}
+
+pub fn set_closing_callback(callback: Option<ClosingCallback>) {
+    update(|callbacks| callbacks.closing = callback);
+}
+
+pub fn set_focus_in_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.focus_in = callback);
+}
+
+pub fn set_focus_out_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.focus_out = callback);
+}
+
+pub fn set_moved_callback(callback: Option<SizeCallback>) {
+    update(|callbacks| callbacks.moved = callback);
+}
+
+pub fn set_resized_callback(callback: Option<SizeCallback>) {
+    update(|callbacks| callbacks.resized = callback);
+}
+
+pub fn set_maximized_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.maximized = callback);
+}
+
+pub fn set_restored_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.restored = callback);
+}
+
+pub fn set_minimized_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.minimized = callback);
+}
+
+pub fn set_web_message_callback(callback: Option<MessageCallback>) {
+    update(|callbacks| callbacks.web_message = callback);
+}
+
+/// Replaces one callback, which the delegates read on the next event.
+fn update(change: impl FnOnce(&mut Callbacks)) {
+    if let Ok(mut guard) = CALLBACKS.lock() {
+        if let Some(callbacks) = guard.as_mut() {
+            change(callbacks);
+        }
+    }
+}
+
+pub fn clear_browser_autofill() {
+    // WKWebView has no API that drops the saved form values; the managed side only asks on Windows.
 }
 
 pub fn start_dragging() {
@@ -926,6 +1149,123 @@ pub fn start_dragging() {
     if let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() {
         window.performWindowDragWithEvent(&event);
     }
+}
+
+pub fn start_resizing(hit_test: c_int) {
+    let Some(window) = window() else {
+        return;
+    };
+
+    let Some(edge) = resize_edge(hit_test) else {
+        return;
+    };
+
+    // AppKit has no "begin resize" call: a borderless window is resized by following the mouse
+    // until the button comes up. The frame is the outer one, which is what the edges move.
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return;
+    }
+
+    let frame = window.frame();
+    let start = NSEvent::mouseLocation();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+
+    while NSEvent::pressedMouseButtons() & 1 != 0 && std::time::Instant::now() < deadline {
+        let now = NSEvent::mouseLocation();
+        let (dx, dy) = (now.x - start.x, now.y - start.y);
+
+        // Cocoa counts y upwards from the bottom, so "top" grows the height while "bottom" moves the
+        // origin up with it.
+        let mut rect = frame;
+        let mut width = frame.size.width;
+        let mut height = frame.size.height;
+
+        if edge.left {
+            rect.origin.x += dx;
+            width -= dx;
+        } else if edge.right {
+            width += dx;
+        }
+
+        if edge.top {
+            height += dy;
+        } else if edge.bottom {
+            rect.origin.y += dy;
+            height -= dy;
+        }
+
+        let minimum = MINIMUM.with(|slot| slot.get());
+        rect.size = NSSize::new(
+            width.max(minimum.0.max(1) as f64),
+            height.max(minimum.1.max(1) as f64),
+        );
+
+        window.setFrame_display(rect, true);
+
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
+/// The edges each `PhotinoWindowHitTestCode` moves, in the order the managed enum declares it.
+struct Edges {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+fn resize_edge(hit_test: c_int) -> Option<Edges> {
+    Some(match hit_test {
+        0 => Edges {
+            left: true,
+            right: false,
+            top: false,
+            bottom: false,
+        },
+        1 => Edges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: false,
+        },
+        2 => Edges {
+            left: false,
+            right: false,
+            top: true,
+            bottom: false,
+        },
+        3 => Edges {
+            left: false,
+            right: false,
+            top: false,
+            bottom: true,
+        },
+        4 => Edges {
+            left: true,
+            right: false,
+            top: true,
+            bottom: false,
+        },
+        5 => Edges {
+            left: false,
+            right: true,
+            top: true,
+            bottom: false,
+        },
+        6 => Edges {
+            left: true,
+            right: false,
+            top: false,
+            bottom: true,
+        },
+        7 => Edges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        },
+        _ => return None,
+    })
 }
 
 pub fn center() {
@@ -985,7 +1325,12 @@ fn file_types(filters: &[*const c_char]) -> Option<Retained<NSArray<NSString>>> 
     (!types.is_empty()).then(|| NSArray::from_retained_slice(&types))
 }
 
-pub fn show_open_file(title: &str, default_path: &str, multi_select: bool, filters: &[*const c_char]) -> Vec<String> {
+pub fn show_open_file(
+    title: &str,
+    default_path: &str,
+    multi_select: bool,
+    filters: &[*const c_char],
+) -> Vec<String> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
     };
@@ -1060,7 +1405,11 @@ pub fn show_open_folder(title: &str, default_path: &str, multi_select: bool) -> 
     paths
 }
 
-pub fn show_save_file(title: &str, default_path: &str, filters: &[*const c_char]) -> Option<String> {
+pub fn show_save_file(
+    title: &str,
+    default_path: &str,
+    filters: &[*const c_char],
+) -> Option<String> {
     let mtm = MainThreadMarker::new()?;
 
     let panel = NSSavePanel::savePanel(mtm);
@@ -1080,7 +1429,10 @@ pub fn show_save_file(title: &str, default_path: &str, filters: &[*const c_char]
         return None;
     }
 
-    panel.URL().and_then(|url| url.path()).map(|path| path.to_string())
+    panel
+        .URL()
+        .and_then(|url| url.path())
+        .map(|path| path.to_string())
 }
 
 /// The answer values are the ones in Photino's header: Cancel is -1, Ok counts up from zero.
@@ -1129,9 +1481,24 @@ pub fn show_message(title: &str, text: &str, buttons: c_int, icon: c_int) -> c_i
     }
 }
 
-pub fn show_notification(_title: &str, _body: &str) {
-    // User notifications need a signed application bundle; the applications using this backend do
-    // not ask for one.
+pub fn show_notification(title: &str, body: &str) {
+    // UserNotifications needs an application bundle with an identifier, which an unbundled binary
+    // does not have. `osascript` goes through the same notification centre and works either way.
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        escape_applescript(body),
+        escape_applescript(title)
+    );
+
+    let _ = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .spawn();
+}
+
+/// The text an AppleScript string literal carries, with the characters it would otherwise read.
+fn escape_applescript(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 // Silence unused-import warnings for helpers only some platforms use.

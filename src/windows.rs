@@ -1,11 +1,13 @@
 // Windows backend: an HWND and WebView2 behind the same ABI as the other platforms.
 
 use std::ffi::c_int;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    ClearBrowsingDataCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -50,14 +52,22 @@ struct Callbacks {
     focus_out: Option<VoidCallback>,
     resized: Option<SizeCallback>,
     moved: Option<SizeCallback>,
+    maximized: Option<VoidCallback>,
+    restored: Option<VoidCallback>,
+    minimized: Option<VoidCallback>,
     web_message: Option<MessageCallback>,
 }
 
 static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
+
+/// The last state WM_SIZE reported for this window, so a restore is only announced once.
+static WAS_MAXIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAS_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// One waiter per posted invoke. Several threads can be waiting at once, so a single slot would
 /// let one caller's completion wake another caller while its own work is still queued.
-static INVOKE_WAITERS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<()>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static INVOKE_WAITERS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<()>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 static INVOKE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const WM_INVOKE: u32 = WM_USER + 2;
 const WM_SEND_MESSAGE: u32 = WM_USER + 3;
@@ -132,7 +142,12 @@ fn on_web_message(message: &str) {
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match message {
         WM_CLOSE => {
             let allowed = closing_allowed();
@@ -161,6 +176,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 if let Some(Some(callback)) = guard.as_ref().map(|c| c.resized) {
                     callback(rect.right - rect.left, rect.bottom - rect.top);
                 }
+            }
+
+            // Every ordinary resize arrives as SIZE_RESTORED too, so a restore is only announced
+            // when the window really left the maximized or minimized state.
+            let maximized = wparam.0 as u32 == SIZE_MAXIMIZED;
+            let minimized = wparam.0 as u32 == SIZE_MINIMIZED;
+
+            let was_maximized = WAS_MAXIMIZED.swap(maximized, Ordering::Relaxed);
+            let was_minimized = WAS_MINIMIZED.swap(minimized, Ordering::Relaxed);
+
+            if maximized && !was_maximized {
+                call(|callbacks| callbacks.maximized.map(|callback| callback as usize));
+            }
+
+            if minimized && !was_minimized {
+                call(|callbacks| callbacks.minimized.map(|callback| callback as usize));
+            }
+
+            if (was_maximized || was_minimized) && !maximized && !minimized {
+                call(|callbacks| callbacks.restored.map(|callback| callback as usize));
             }
 
             LRESULT(0)
@@ -260,7 +295,11 @@ fn trace(message: &str) {
 
     let path = std::env::temp_dir().join("photino-rs.log");
 
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(file, "{}", message);
     }
 }
@@ -284,8 +323,8 @@ fn mark(label: &str) {
 pub fn millis_since_launch() -> u128 {
     #[cfg(windows)]
     {
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
         use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
         // SAFETY: both calls only read this process's times.
         unsafe {
@@ -294,8 +333,17 @@ pub fn millis_since_launch() -> u128 {
             let mut kernel = FILETIME::default();
             let mut user = FILETIME::default();
 
-            if GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user).is_ok() {
-                let start = ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) as i64;
+            if GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+            .is_ok()
+            {
+                let start =
+                    ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) as i64;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_nanos() as i64)
@@ -355,31 +403,33 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
 
     let requested = folder.clone();
     let pending_schemes = schemes.clone();
-    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
-        if let Err(error) = &result {
-            trace(&format!("environment failed: {:?}", error));
-        }
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |result, environment| {
+            if let Err(error) = &result {
+                trace(&format!("environment failed: {:?}", error));
+            }
 
-        result?;
+            result?;
 
-        mark("environment ready");
-        let Some(environment) = environment else {
-            trace("environment missing");
-            return Ok(());
-        };
+            mark("environment ready");
+            let Some(environment) = environment else {
+                trace("environment missing");
+                return Ok(());
+            };
 
-        if let Ok(mut slot) = ENVIRONMENT.lock() {
-            slot.0 = Some((requested.clone(), environment.clone()));
-        }
+            if let Ok(mut slot) = ENVIRONMENT.lock() {
+                slot.0 = Some((requested.clone(), environment.clone()));
+            }
 
-        let waiting = WAITING.lock().ok().and_then(|mut slot| slot.0.take());
+            let waiting = WAITING.lock().ok().and_then(|mut slot| slot.0.take());
 
-        if let Some((hwnd, config)) = waiting {
-            create_controller(&environment, hwnd, config, pending_schemes.clone());
-        }
+            if let Some((hwnd, config)) = waiting {
+                create_controller(&environment, hwnd, config, pending_schemes.clone());
+            }
 
-        Ok(())
-    }));
+            Ok(())
+        },
+    ));
 
     // SAFETY: this is the entry point for everything above.
     unsafe {
@@ -397,7 +447,8 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
             let mut registrations = Vec::new();
 
             for scheme in &schemes {
-                let registration = webview2_com::CoreWebView2CustomSchemeRegistration::new(scheme.clone());
+                let registration =
+                    webview2_com::CoreWebView2CustomSchemeRegistration::new(scheme.clone());
                 registration.set_treat_as_secure(true);
                 registration.set_allowed_origins(vec!["*".to_string()]);
 
@@ -411,10 +462,18 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
         }
 
         let options: ICoreWebView2EnvironmentOptions = options.into();
-        let result = CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, Some(&options), &handler);
+        let result = CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            &folder,
+            Some(&options),
+            &handler,
+        );
 
         if let Err(error) = result {
-            trace(&format!("CreateCoreWebView2EnvironmentWithOptions failed: {:?}", error));
+            trace(&format!(
+                "CreateCoreWebView2EnvironmentWithOptions failed: {:?}",
+                error
+            ));
         }
     }
 }
@@ -461,7 +520,11 @@ fn auto_string(value: *const c_char) -> String {
 }
 
 /// Turns the record managed code returned into a WebView2 response and frees its memory.
-fn reply(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResourceRequestedEventArgs, answer: *mut WebResourceResponse) {
+fn reply(
+    environment: &ICoreWebView2Environment,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    answer: *mut WebResourceResponse,
+) {
     if answer.is_null() {
         return;
     }
@@ -469,7 +532,11 @@ fn reply(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResource
     // SAFETY: the managed side allocated every pointer for exactly one read.
     unsafe {
         let record = &*answer;
-        let status = if record.status_code > 0 { record.status_code } else { 200 };
+        let status = if record.status_code > 0 {
+            record.status_code
+        } else {
+            200
+        };
 
         let content_type = if record.content_type.is_null() {
             "application/octet-stream".to_string()
@@ -482,7 +549,8 @@ fn reply(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResource
         let body: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
             Vec::new()
         } else {
-            std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+            std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize)
+                .to_vec()
         };
 
         let mut headers = String::new();
@@ -546,7 +614,10 @@ fn reason_phrase(status: i32) -> &'static str {
 }
 
 /// Answers one scheme request from managed code and hands the result back to WebView2.
-fn serve_resource(environment: &ICoreWebView2Environment, args: &ICoreWebView2WebResourceRequestedEventArgs) {
+fn serve_resource(
+    environment: &ICoreWebView2Environment,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+) {
     trace("resource requested");
     // SAFETY: the request and its strings are alive for the length of this callback.
     unsafe {
@@ -555,10 +626,18 @@ fn serve_resource(environment: &ICoreWebView2Environment, args: &ICoreWebView2We
         };
 
         let mut uri_raw = PWSTR::null();
-        let uri = if request.Uri(&mut uri_raw).is_ok() { uri_raw.to_string().unwrap_or_default() } else { String::new() };
+        let uri = if request.Uri(&mut uri_raw).is_ok() {
+            uri_raw.to_string().unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let mut method_raw = PWSTR::null();
-        let method = if request.Method(&mut method_raw).is_ok() { method_raw.to_string().unwrap_or_default() } else { String::new() };
+        let method = if request.Method(&mut method_raw).is_ok() {
+            method_raw.to_string().unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         trace(&format!("resource {method} {uri}"));
         let mut header_text = String::new();
@@ -597,7 +676,15 @@ fn serve_resource(environment: &ICoreWebView2Environment, args: &ICoreWebView2We
             loop {
                 let mut read = 0u32;
 
-                if content.Read(chunk.as_mut_ptr().cast(), chunk.len() as u32, Some(&mut read)).is_err() || read == 0 {
+                if content
+                    .Read(
+                        chunk.as_mut_ptr().cast(),
+                        chunk.len() as u32,
+                        Some(&mut read),
+                    )
+                    .is_err()
+                    || read == 0
+                {
                     break;
                 }
 
@@ -606,7 +693,10 @@ fn serve_resource(environment: &ICoreWebView2Environment, args: &ICoreWebView2We
         }
 
         let installed = resource_handler();
-        trace(&format!("resource handler installed: {}", installed.is_some()));
+        trace(&format!(
+            "resource handler installed: {}",
+            installed.is_some()
+        ));
 
         let Some(handler) = resource_handler() else {
             let legacy = LEGACY_HANDLER.lock().ok().and_then(|slot| slot.0);
@@ -618,7 +708,10 @@ fn serve_resource(environment: &ICoreWebView2Environment, args: &ICoreWebView2We
             let uri_c = wide(&uri);
             let headers_c = wide(&header_text);
 
-            let answer = legacy(uri_c.as_ptr() as *const c_char, headers_c.as_ptr() as *const c_char);
+            let answer = legacy(
+                uri_c.as_ptr() as *const c_char,
+                headers_c.as_ptr() as *const c_char,
+            );
             reply(environment, args, answer);
 
             return;
@@ -660,110 +753,120 @@ fn create_controller(
     let environment = environment.clone();
     let controller_environment = environment.clone();
 
-    let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
-        if let Err(error) = &result {
-            trace(&format!("controller failed: {:?}", error));
-        }
-
-        result?;
-
-        mark("controller ready, navigated");
-        let Some(controller) = controller else {
-            trace("controller missing");
-            return Ok(());
-        };
-
-        // SAFETY: both objects are live for the length of this callback.
-        unsafe {
-            let mut client = RECT::default();
-            let _ = GetClientRect(hwnd, &mut client);
-            let _ = controller.SetBounds(client);
-            let _ = controller.SetIsVisible(true);
-
-            let webview = controller.CoreWebView2()?;
-
-            if let Ok(settings) = webview.Settings() {
-                let _ = settings.SetAreDevToolsEnabled(dev_tools);
-                let _ = settings.SetAreDefaultScriptDialogsEnabled(true);
-                let _ = settings.SetIsScriptEnabled(true);
-                let _ = settings.SetIsWebMessageEnabled(true);
-                let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
+    let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| {
+            if let Err(error) = &result {
+                trace(&format!("controller failed: {:?}", error));
             }
 
-            if transparent {
-                if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
-                    let _ = controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                        A: 0,
-                        R: 0,
-                        G: 0,
-                        B: 0,
-                    });
+            result?;
+
+            mark("controller ready, navigated");
+            let Some(controller) = controller else {
+                trace("controller missing");
+                return Ok(());
+            };
+
+            // SAFETY: both objects are live for the length of this callback.
+            unsafe {
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let _ = controller.SetBounds(client);
+                let _ = controller.SetIsVisible(true);
+
+                let webview = controller.CoreWebView2()?;
+
+                if let Ok(settings) = webview.Settings() {
+                    let _ = settings.SetAreDevToolsEnabled(dev_tools);
+                    let _ = settings.SetAreDefaultScriptDialogsEnabled(true);
+                    let _ = settings.SetIsScriptEnabled(true);
+                    let _ = settings.SetIsWebMessageEnabled(true);
+                    let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
                 }
-            }
 
-            if zoom > 0 {
-                if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
-                    let _ = controller3.SetZoomFactor(zoom as f64 / 100.0);
-                }
-            }
-
-            for scheme in &schemes {
-                let filter = HSTRING::from(format!("{scheme}://*/*"));
-                let added = webview.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-                trace(&format!("filter {scheme} -> {:?}", added));
-            }
-
-            if !schemes.is_empty() {
-                let mut resource_token = Default::default();
-                let served = environment.clone();
-                let resource_handler = webview2_com::WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
-                    if let Some(args) = args {
-                        serve_resource(&served, &args);
+                if transparent {
+                    if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
+                        let _ = controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                            A: 0,
+                            R: 0,
+                            G: 0,
+                            B: 0,
+                        });
                     }
+                }
 
-                    Ok(())
-                }));
-                let registered = webview.add_WebResourceRequested(&resource_handler, &mut resource_token);
-                trace(&format!("resource handler -> {:?}", registered));
-            }
+                if zoom > 0 {
+                    if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
+                        let _ = controller3.SetZoomFactor(zoom as f64 / 100.0);
+                    }
+                }
 
-            let bridge = HSTRING::from(
+                for scheme in &schemes {
+                    let filter = HSTRING::from(format!("{scheme}://*/*"));
+                    let added = webview.AddWebResourceRequestedFilter(
+                        &filter,
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    );
+                    trace(&format!("filter {scheme} -> {:?}", added));
+                }
+
+                if !schemes.is_empty() {
+                    let mut resource_token = Default::default();
+                    let served = environment.clone();
+                    let resource_handler = webview2_com::WebResourceRequestedEventHandler::create(
+                        Box::new(move |_sender, args| {
+                            if let Some(args) = args {
+                                serve_resource(&served, &args);
+                            }
+
+                            Ok(())
+                        }),
+                    );
+                    let registered =
+                        webview.add_WebResourceRequested(&resource_handler, &mut resource_token);
+                    trace(&format!("resource handler -> {:?}", registered));
+                }
+
+                let bridge = HSTRING::from(
                 "window.external = {\
                     sendMessage: function(message) { window.chrome.webview.postMessage(message); },\
                     receiveMessage: function(callback) { window.chrome.webview.addEventListener('message', function(e) { callback(e.data); }); }\
                  };",
             );
-            let _ = webview.AddScriptToExecuteOnDocumentCreated(&bridge, None);
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(&bridge, None);
 
-            let mut token = Default::default();
-            let message_handler = webview2_com::WebMessageReceivedEventHandler::create(Box::new(|_sender, args| {
-                if let Some(args) = args {
-                    let mut raw = PWSTR::null();
-                    if args.TryGetWebMessageAsString(&mut raw).is_ok() {
-                        let text = raw.to_string().unwrap_or_default();
-                        on_web_message(&text);
-                    }
+                let mut token = Default::default();
+                let message_handler = webview2_com::WebMessageReceivedEventHandler::create(
+                    Box::new(|_sender, args| {
+                        if let Some(args) = args {
+                            let mut raw = PWSTR::null();
+                            if args.TryGetWebMessageAsString(&mut raw).is_ok() {
+                                let text = raw.to_string().unwrap_or_default();
+                                on_web_message(&text);
+                            }
+                        }
+                        Ok(())
+                    }),
+                );
+                let _ = webview.add_WebMessageReceived(&message_handler, &mut token);
+
+                if let Some(url) = start_url.as_deref() {
+                    let navigated = webview.Navigate(&HSTRING::from(url));
+                    trace(&format!("navigate {url} -> {:?}", navigated.map(|_| ())));
+                } else if let Some(html) = start_string.as_deref() {
+                    let _ = webview.NavigateToString(&HSTRING::from(html));
                 }
-                Ok(())
-            }));
-            let _ = webview.add_WebMessageReceived(&message_handler, &mut token);
 
-            if let Some(url) = start_url.as_deref() {
-                let navigated = webview.Navigate(&HSTRING::from(url));
-                trace(&format!("navigate {url} -> {:?}", navigated.map(|_| ())));
-            } else if let Some(html) = start_string.as_deref() {
-                let _ = webview.NavigateToString(&HSTRING::from(html));
+                with_mut(|window| {
+                    window.webview = Some(webview);
+                    window.controller = Some(controller);
+                    window.title = title;
+                });
             }
 
-            with_mut(|window| {
-                window.webview = Some(webview);
-                window.controller = Some(controller);
-                window.title = title;
-            });
-        }
-
-        Ok(())
-    }));
+            Ok(())
+        },
+    ));
 
     // SAFETY: the controller is created on this thread, which owns the window.
     unsafe {
@@ -813,6 +916,9 @@ pub fn create(params: &PhotinoInitParams) -> bool {
                 focus_out: params.focus_out_handler,
                 resized: params.resized_handler,
                 moved: params.moved_handler,
+                maximized: params.maximized_handler,
+                restored: params.restored_handler,
+                minimized: params.minimized_handler,
                 web_message: params.web_message_received_handler,
             });
         }
@@ -852,8 +958,16 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         let app_id = text(params.notification_registration_id)
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| title.clone());
-        let width = if params.use_os_default_size != 0 { 800 } else { params.width.max(1) };
-        let height = if params.use_os_default_size != 0 { 600 } else { params.height.max(1) };
+        let width = if params.use_os_default_size != 0 {
+            800
+        } else {
+            params.width.max(1)
+        };
+        let height = if params.use_os_default_size != 0 {
+            600
+        } else {
+            params.height.max(1)
+        };
 
         let style = if params.chromeless != 0 || params.full_screen != 0 {
             WS_POPUP
@@ -887,7 +1001,6 @@ pub fn create(params: &PhotinoInitParams) -> bool {
             trace("create: CreateWindowExW failed");
             return false;
         };
-
 
         if let Ok(mut slot) = CURRENT.lock() {
             *slot = Some(Shared(Window {
@@ -989,7 +1102,12 @@ pub fn send_web_message(message: &str) {
         }
 
         let boxed = Box::into_raw(Box::new(message.to_string()));
-        let _ = PostMessageW(Some(hwnd), WM_SEND_MESSAGE, WPARAM(0), LPARAM(boxed as isize));
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_SEND_MESSAGE,
+            WPARAM(0),
+            LPARAM(boxed as isize),
+        );
     }
 }
 
@@ -1017,7 +1135,10 @@ pub fn invoke(action: Action) {
         return;
     };
 
-    trace(&format!("invoke: hwnd {:?} direct={}", hwnd, on_window_thread));
+    trace(&format!(
+        "invoke: hwnd {:?} direct={}",
+        hwnd, on_window_thread
+    ));
 
     if on_window_thread {
         action();
@@ -1035,7 +1156,12 @@ pub fn invoke(action: Action) {
     // On the window's own thread the work is simply done; from another thread it is posted and
     // waited for, which is also what keeps the caller's delegate alive while it runs.
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(id as isize));
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_INVOKE,
+            WPARAM(action as usize),
+            LPARAM(id as isize),
+        );
     }
 
     let _ = receiver.recv();
@@ -1155,7 +1281,11 @@ pub fn set_topmost(topmost: bool) {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
-                Some(if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                Some(if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                }),
                 0,
                 0,
                 0,
@@ -1284,7 +1414,9 @@ pub fn handle() -> *mut c_void {
 
 pub fn screen_dpi() -> u32 {
     // SAFETY: reading the DPI of this window.
-    hwnd().map(|hwnd| unsafe { GetDpiForWindow(hwnd) }).unwrap_or(96)
+    hwnd()
+        .map(|hwnd| unsafe { GetDpiForWindow(hwnd) })
+        .unwrap_or(96)
 }
 
 pub fn set_icon_file(path: &str) {
@@ -1304,7 +1436,12 @@ pub fn set_icon_file(path: &str) {
         );
 
         if let Ok(icon) = icon {
-            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
         }
     }
 }
@@ -1353,16 +1490,125 @@ pub fn set_dev_tools(enabled: bool) {
     }
 }
 
+/// Replaces one callback the managed side owns. The window keeps them in one slot, so a later
+/// registration takes effect for the next event, exactly like the constructor's callbacks.
+fn update(change: impl FnOnce(&mut Callbacks)) {
+    if let Ok(mut guard) = CALLBACKS.lock() {
+        if let Some(callbacks) = guard.as_mut() {
+            change(callbacks);
+        }
+    }
+}
+
+pub fn set_closing_callback(callback: Option<ClosingCallback>) {
+    update(|callbacks| callbacks.closing = callback);
+}
+
+pub fn set_focus_in_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.focus_in = callback);
+}
+
+pub fn set_focus_out_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.focus_out = callback);
+}
+
+pub fn set_moved_callback(callback: Option<SizeCallback>) {
+    update(|callbacks| callbacks.moved = callback);
+}
+
+pub fn set_resized_callback(callback: Option<SizeCallback>) {
+    update(|callbacks| callbacks.resized = callback);
+}
+
+pub fn set_maximized_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.maximized = callback);
+}
+
+pub fn set_restored_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.restored = callback);
+}
+
+pub fn set_minimized_callback(callback: Option<VoidCallback>) {
+    update(|callbacks| callbacks.minimized = callback);
+}
+
+pub fn set_web_message_callback(callback: Option<MessageCallback>) {
+    update(|callbacks| callbacks.web_message = callback);
+}
+
+pub fn clear_browser_autofill() {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: querying the interfaces the profile hides behind, then asking it to drop the autofill
+    // data. Both interfaces exist on every WebView2 runtime this ships against.
+    unsafe {
+        let Ok(webview) = webview.cast::<ICoreWebView2_13>() else {
+            return;
+        };
+
+        let Ok(profile) = webview.Profile() else {
+            return;
+        };
+
+        let Ok(profile) = profile.cast::<ICoreWebView2Profile2>() else {
+            return;
+        };
+
+        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE;
+
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+
+        let _ = profile.ClearBrowsingData(kinds, &handler);
+    }
+}
+
 pub fn start_dragging() {
+    begin_drag(HTCAPTION);
+}
+
+pub fn start_resizing(hit_test: c_int) {
+    let Some(code) = hit_test_code(hit_test) else {
+        return;
+    };
+
+    begin_drag(code);
+}
+
+/// Hands the window a non-client hit test, which is how Windows starts its own move and resize
+/// loops. The mouse is already captured by the page, so the system takes the drag from here.
+fn begin_drag(code: u32) {
     let Some(hwnd) = hwnd() else {
         return;
     };
 
-    // SAFETY: handing this window's caption to the system drag loop.
+    // SAFETY: releasing this thread's capture and handing the hit test to the window procedure.
     unsafe {
         let _ = ReleaseCapture();
-        SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+        SendMessageW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            Some(WPARAM(code as usize)),
+            Some(LPARAM(0)),
+        );
     }
+}
+
+/// The non-client hit test for each edge of the managed `PhotinoWindowHitTestCode`.
+fn hit_test_code(hit_test: c_int) -> Option<u32> {
+    Some(match hit_test {
+        0 => HTLEFT,
+        1 => HTRIGHT,
+        2 => HTTOP,
+        3 => HTBOTTOM,
+        4 => HTTOPLEFT,
+        5 => HTTOPRIGHT,
+        6 => HTBOTTOMLEFT,
+        7 => HTBOTTOMRIGHT,
+        _ => return None,
+    })
 }
 
 pub fn center() {
@@ -1388,7 +1634,15 @@ pub fn center() {
             let left = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
             let top = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2;
 
-            let _ = SetWindowPos(hwnd, None, left, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                left,
+                top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 }
@@ -1399,7 +1653,12 @@ pub fn monitors(callback: MonitorsCallback) {
         stop: bool,
     }
 
-    unsafe extern "system" fn visit_monitor(monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+    unsafe extern "system" fn visit_monitor(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
         // SAFETY: the data pointer is the Visit owned by monitors() for the length of the call.
         let context = &mut *(data.0 as *mut Visit);
 
@@ -1423,8 +1682,18 @@ pub fn monitors(callback: MonitorsCallback) {
         let work = info.monitorInfo.rcWork;
 
         let answer = Monitor {
-            monitor: [area.left, area.top, area.right - area.left, area.bottom - area.top],
-            work: [work.left, work.top, work.right - work.left, work.bottom - work.top],
+            monitor: [
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+            ],
+            work: [
+                work.left,
+                work.top,
+                work.right - work.left,
+                work.bottom - work.top,
+            ],
             scale: dpi_x as f64 / 96.0,
         };
 
@@ -1436,11 +1705,19 @@ pub fn monitors(callback: MonitorsCallback) {
         TRUE
     }
 
-    let mut context = Visit { callback, stop: false };
+    let mut context = Visit {
+        callback,
+        stop: false,
+    };
 
     // SAFETY: the enumeration is synchronous and the context outlives it.
     unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(visit_monitor), LPARAM(&mut context as *mut Visit as isize));
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(visit_monitor),
+            LPARAM(&mut context as *mut Visit as isize),
+        );
     }
 }
 

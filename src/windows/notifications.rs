@@ -1,7 +1,7 @@
 // Windows toasts: the registry entry, the Start Menu shortcut Windows attributes them to, and the
 // WinRT notification itself. Called from the window thread.
 
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
@@ -10,8 +10,8 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::IShellLinkW;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
@@ -51,7 +51,11 @@ pub fn show_notification(title: &str, body: &str) {
 pub(super) fn show_toast(title: &str, body: &str) {
     trace("show_toast: enter");
     let Some((app_id, notifications, icon)) = with(|window| {
-        (window.app_id.clone(), window.notifications, window.icon.clone())
+        (
+            window.app_id.clone(),
+            window.notifications,
+            window.icon.clone(),
+        )
     }) else {
         return;
     };
@@ -60,7 +64,9 @@ pub(super) fn show_toast(title: &str, body: &str) {
         return;
     }
 
-    trace(&format!("show_toast: app_id={app_id:?} enabled={notifications}"));
+    trace(&format!(
+        "show_toast: app_id={app_id:?} enabled={notifications}"
+    ));
     register_app_id(&app_id, &app_id, icon.as_deref());
     trace("show_toast: registered");
 
@@ -130,7 +136,9 @@ fn register_app_id(app_id: &str, display_name: &str, icon: Option<&str>) {
         );
 
         if status != ERROR_SUCCESS {
-            trace(&format!("toast: could not open the app id key ({status:?})"));
+            trace(&format!(
+                "toast: could not open the app id key ({status:?})"
+            ));
             return;
         }
 
@@ -182,7 +190,9 @@ fn create_shortcut(app_id: &str, display_name: &str, exe: &str) {
 
     // SAFETY: a shell link on this thread's COM apartment.
     unsafe {
-        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER) else {
+        let Ok(link) =
+            CoCreateInstance::<_, IShellLinkW>(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER)
+        else {
             return;
         };
 

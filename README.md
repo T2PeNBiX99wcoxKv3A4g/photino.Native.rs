@@ -20,11 +20,18 @@ wired, but has only been built by CI, never run.
 | Window icons, zoom, dpi, monitors, dragging, centring | done | done | partial |
 | Native dialogs (open/save/folder/message) | done | done | done |
 | Custom schemes, answered by managed code | done | done | done |
-| Notifications | done | done | not routed |
-| Maximized/minimized/restored callbacks | not wired | not wired | not wired |
+| Notifications | done | done | done |
+| Maximized/minimized/restored callbacks | done | done | done |
+| Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
+| Clearing the browser's autofill data | n/a | done | n/a |
 
 macOS has no window icons, and the zoom value is remembered rather than read back from the web
-view.
+view. AppKit has no "begin resize" call, so `StartResizing` on macOS follows the mouse itself while
+the button is held — the only part of the macOS backend written without a Mac to try it on.
+
+The callbacks the managed side can replace after the window exists (`Photino_Set…Callback`) write
+to the same slot the constructor fills, so a later registration takes effect on the next event
+instead of being ignored.
 
 The backends are laid out one concern per file, so a file stays readable:
 

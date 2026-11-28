@@ -1,7 +1,7 @@
 // Windows dialogs: the shell's own file and folder pickers, and the message box. Every one of them
 // is owned by the window and runs on its thread.
 
-use windows::core::{HSTRING, Interface, PCWSTR, GUID};
+use windows::core::{Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
@@ -12,9 +12,9 @@ use windows::Win32::UI::Shell::{
     FOS_NOCHANGEDIR, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDABORT, IDIGNORE, IDNO, IDOK, IDRETRY, IDYES, MB_ABORTRETRYIGNORE, MB_ICONERROR,
+    MessageBoxW, IDABORT, IDIGNORE, IDNO, IDOK, IDRETRY, IDYES, MB_ABORTRETRYIGNORE, MB_ICONERROR,
     MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_RETRYCANCEL,
-    MB_YESNO, MB_YESNOCANCEL, MessageBoxW,
+    MB_YESNO, MB_YESNOCANCEL,
 };
 
 use super::with;
@@ -28,7 +28,11 @@ fn create_dialog(save: bool, title: &str, default_path: &str) -> Option<IFileDia
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        let clsid = if save { CLSID_FILE_SAVE_DIALOG } else { CLSID_FILE_OPEN_DIALOG };
+        let clsid = if save {
+            CLSID_FILE_SAVE_DIALOG
+        } else {
+            CLSID_FILE_OPEN_DIALOG
+        };
         let dialog: IFileDialog = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER).ok()?;
 
         if !title.is_empty() {
@@ -36,7 +40,9 @@ fn create_dialog(save: bool, title: &str, default_path: &str) -> Option<IFileDia
         }
 
         if !default_path.is_empty() {
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(default_path), None) {
+            if let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(default_path), None)
+            {
                 let _ = dialog.SetFolder(&item);
             }
         }
@@ -181,7 +187,11 @@ pub fn show_open_folder(title: &str, default_path: &str, multi_select: bool) -> 
     }
 }
 
-pub fn show_save_file(title: &str, default_path: &str, filters: &[*const c_char]) -> Option<String> {
+pub fn show_save_file(
+    title: &str,
+    default_path: &str,
+    filters: &[*const c_char],
+) -> Option<String> {
     let dialog = create_dialog(true, title, default_path)?;
 
     set_filters(&dialog, filters);
