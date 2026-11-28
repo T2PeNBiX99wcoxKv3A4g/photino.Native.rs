@@ -1,0 +1,28 @@
+# https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+version: 2
+
+updates:
+  # The crate - Cargo.toml at the repository root.
+  # Its lockfile is committed, so the whole dependency graph is covered. Rust treats a minor bump
+  # of a 0.x crate as breaking, so a red build right after such a PR is expected; it is fixed in
+  # the same branch rather than blocking the update.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: daily
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+
+  # The workflow files - .github/workflows/*
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+    commit-message:
+      prefix: "chore"
+      include: "scope"
