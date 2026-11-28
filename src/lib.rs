@@ -37,6 +37,25 @@ pub struct WebResourceResponse {
 
 pub type ResourceCallback = extern "C" fn(*const c_char, *const c_char) -> *mut WebResourceResponse;
 
+/// Answers one request for one of the app's custom schemes, with the method, the headers and the
+/// body of the request as well. This is what lets managed code serve a whole interface — pages,
+/// scripts, images and calls with a body — without a local server.
+pub type ResourceRequestCallback = extern "C" fn(
+    url: *const c_char,
+    method: *const c_char,
+    headers: *const c_char,
+    body: *const u8,
+    body_length: usize,
+) -> *mut WebResourceResponse;
+
+/// The handler set with `Photino_SetResourceHandler`, if any. Used in preference to the per-window
+/// `custom_scheme_handler` the constructor carries.
+pub static RESOURCE_HANDLER: std::sync::Mutex<Option<ResourceRequestCallback>> = std::sync::Mutex::new(None);
+
+pub fn resource_handler() -> Option<ResourceRequestCallback> {
+    RESOURCE_HANDLER.lock().ok().and_then(|slot| *slot)
+}
+
 #[repr(C)]
 pub struct PhotinoInitParams {
     pub start_string: *const c_char,
@@ -283,7 +302,8 @@ mod platform {
         // Window callbacks, each optional.
         if let Some(callback) = params.closing_handler {
             window.connect_delete_event(move |_, _| {
-                if callback() != 0 {
+                // The managed side returns 1 to keep the window open and 0 to let it close.
+                if callback() == 0 {
                     glib::Propagation::Proceed
                 } else {
                     glib::Propagation::Stop

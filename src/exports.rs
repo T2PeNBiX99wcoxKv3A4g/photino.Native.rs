@@ -166,7 +166,10 @@ pub extern "C" fn Photino_dtor(_instance: *mut c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_register_win32(_hinstance: *mut c_void) {}
+pub extern "C" fn Photino_register_win32(_hinstance: *mut c_void) {
+    #[cfg(windows)]
+    crate::windows_backend::trace_export("Photino_register_win32 entered");
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_getHwnd_win32(_instance: *mut c_void) -> *mut c_void {
@@ -476,6 +479,15 @@ pub extern "C" fn Photino_GetUserAgent(_instance: *mut c_void) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn Photino_AddCustomSchemeName(_instance: *mut c_void, _scheme: *const c_char) {}
+
+/// Sets the process-wide handler for every custom scheme. Photino.NET calls this before the window
+/// is created, which is the only moment a scheme can still be registered on Windows.
+#[no_mangle]
+pub extern "C" fn Photino_SetResourceHandler(handler: Option<ResourceRequestCallback>) {
+    if let Ok(mut slot) = RESOURCE_HANDLER.lock() {
+        *slot = handler;
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_SetClosingCallback(_instance: *mut c_void, _callback: Option<ClosingCallback>) {}

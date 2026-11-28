@@ -66,7 +66,8 @@ fn webview() -> Option<Retained<WKWebView>> {
 fn closing_allowed() -> bool {
     if let Ok(guard) = CALLBACKS.lock() {
         if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.closing) {
-            return callback() != 0;
+            // The managed side returns 1 to keep the window open and 0 to let it close.
+            return callback() == 0;
         }
     }
 
