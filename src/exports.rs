@@ -719,7 +719,9 @@ pub extern "C" fn Photino_GetUserAgent(_instance: *mut c_void) -> *mut c_char {
 /// Registers one scheme after the window exists. Kept so the old managed API still links; a scheme
 /// has to be known when the browser environment is created, so this cannot do anything on any
 /// platform.
-#[deprecated(note = "a scheme must be registered before the window is created; the constructor's list is the only place that works")]
+#[deprecated(
+    note = "a scheme must be registered before the window is created; the constructor's list is the only place that works"
+)]
 #[no_mangle]
 pub extern "C" fn Photino_AddCustomSchemeName(_instance: *mut c_void, _scheme: *const c_char) {}
 
