@@ -636,9 +636,11 @@ mod platform {
         let escaped = serde_escape(message);
         let script = format!("__dispatchMessageCallback(\"{escaped}\")");
         with(|window| {
-            webkit2gtk::WebViewExt::run_javascript(
+            webkit2gtk::WebViewExt::evaluate_javascript(
                 &window.view,
                 &script,
+                None,
+                None,
                 None::<&gtk::gio::Cancellable>,
                 |_| {},
             );
@@ -647,9 +649,11 @@ mod platform {
 
     pub fn execute_script(script: &str) -> bool {
         match with(|window| {
-            webkit2gtk::WebViewExt::run_javascript(
+            webkit2gtk::WebViewExt::evaluate_javascript(
                 &window.view,
                 script,
+                None,
+                None,
                 None::<&gtk::gio::Cancellable>,
                 |_| {},
             );

@@ -528,17 +528,17 @@ mod portal {
     fn subscribe_activated(connection: &gio::DBusConnection, session: &str) {
         let session = session.to_string();
 
-        connection.signal_subscribe(
+        let subscription = connection.subscribe_to_signal(
             Some(BUS),
             Some(INTERFACE),
             Some("Activated"),
             Some(&session),
             None,
             gio::DBusSignalFlags::NONE,
-            move |_, _, _, _, _, parameters| {
+            move |signal| {
                 // (session_handle, shortcut_id, timestamp, options); the id is read as a string so
                 // the object path in front of it does not have to be matched.
-                let shortcut = parameters.child_value(1);
+                let shortcut = signal.parameters.child_value(1);
 
                 let Some(id) = shortcut.str() else {
                     return;
@@ -562,6 +562,10 @@ mod portal {
                 }
             },
         );
+
+        // The registration lasts as long as the process, which is what the portal expects; a guard
+        // that is dropped here would unsubscribe immediately.
+        std::mem::forget(subscription);
     }
 
     /// One method call, returning the request object path it handed back.
@@ -595,14 +599,15 @@ mod portal {
         let (sender, receiver) = mpsc::channel();
         let context = glib::MainContext::default();
 
-        let subscription = connection.signal_subscribe(
+        let subscription = connection.subscribe_to_signal(
             Some(BUS),
             Some("org.freedesktop.portal.Request"),
             Some("Response"),
             Some(path),
             None,
             gio::DBusSignalFlags::NONE,
-            move |_, _, _, _, _, parameters| {
+            move |signal| {
+                let parameters = signal.parameters;
                 let code = parameters.child_value(0).get::<u32>().unwrap_or(2);
                 let results = glib::VariantDict::new(Some(&parameters.child_value(1)));
 
@@ -621,7 +626,8 @@ mod portal {
             answer = receiver.try_recv().ok();
         }
 
-        connection.signal_unsubscribe(subscription);
+        // Dropping the guard unsubscribes, which is the end of this wait.
+        drop(subscription);
 
         answer.filter(|(code, _)| *code == 0)
     }
