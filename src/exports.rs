@@ -64,6 +64,9 @@ mod unsupported {
         false
     }
     pub fn set_full_screen(_full: bool) {}
+    pub fn get_full_screen() -> bool {
+        false
+    }
     pub fn restore() {}
     pub fn close() {}
     pub fn focus() {}
@@ -248,8 +251,13 @@ pub extern "C" fn Photino_getHwnd_win32(_instance: *mut c_void) -> *mut c_void {
 #[no_mangle]
 pub extern "C" fn Photino_setWebView2RuntimePath_win32(
     _instance: *mut c_void,
-    _path: *const c_char,
+    path: *const c_char,
 ) {
+    #[cfg(windows)]
+    crate::windows_backend::set_webview2_runtime_path(&string(path));
+
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 #[no_mangle]
@@ -424,7 +432,7 @@ pub extern "C" fn Photino_SetFullScreen(_instance: *mut c_void, full_screen: u8)
 
 #[no_mangle]
 pub extern "C" fn Photino_GetFullScreen(_instance: *mut c_void, full_screen: *mut u8) {
-    flag(setting(|settings| settings.full_screen), full_screen);
+    flag(host::get_full_screen(), full_screen);
 }
 
 #[no_mangle]

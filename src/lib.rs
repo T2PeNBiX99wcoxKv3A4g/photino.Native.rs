@@ -5,7 +5,7 @@
 //! library already speaks. Linux first: the window and the page are GTK 3 and WebKitGTK 4.1.
 
 #[cfg(target_os = "linux")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -243,7 +243,6 @@ pub struct Settings {
     pub transparent: bool,
     pub context_menu: bool,
     pub dev_tools: bool,
-    pub full_screen: bool,
     pub grant_browser_permissions: bool,
     pub media_autoplay: bool,
     pub file_system_access: bool,
@@ -263,7 +262,6 @@ pub fn store_settings(params: &PhotinoInitParams) {
         transparent: params.transparent != 0,
         context_menu: params.context_menu_enabled != 0,
         dev_tools: params.dev_tools_enabled != 0,
-        full_screen: params.full_screen != 0,
         grant_browser_permissions: params.grant_browser_permissions != 0,
         media_autoplay: params.media_autoplay_enabled != 0,
         file_system_access: params.file_system_access_enabled != 0,
@@ -342,6 +340,13 @@ mod platform {
         /// Whether the web view may open its own context menu.
         static CONTEXT_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 
+        /// The size limits the window asks its window manager for.
+        static MINIMUM: Cell<(c_int, c_int)> = const { Cell::new((0, 0)) };
+        static MAXIMUM: Cell<(c_int, c_int)> = const { Cell::new((0, 0)) };
+
+        /// Whether WebKit may grant the page's permission requests (camera, microphone, …).
+        static GRANT_PERMISSIONS: Cell<bool> = const { Cell::new(true) };
+
         /// What notifications are attributed to, and whether they are allowed.
         static NOTIFICATION_APP_ID: RefCell<Option<String>> = const { RefCell::new(None) };
         static NOTIFICATION_ICON: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -373,6 +378,44 @@ mod platform {
         CALLBACKS.with(|slot| change(&mut slot.borrow_mut()));
     }
 
+    /// Gives the window manager the smallest and largest size the window may take. GDK replaces the
+    /// whole hint set on every call, so both limits are always written together.
+    fn apply_size_limits(window: &gtk::Window) {
+        let (min_width, min_height) = MINIMUM.with(|slot| slot.get());
+        let (max_width, max_height) = MAXIMUM.with(|slot| slot.get());
+
+        // Zero means "no limit" in the ABI, while GDK wants a real maximum. A maximum below the
+        // minimum is raised to it, as the Windows backend does.
+        let max_width = if max_width > 0 { max_width } else { c_int::MAX };
+        let max_height = if max_height > 0 {
+            max_height
+        } else {
+            c_int::MAX
+        };
+        let max_width = max_width.max(min_width.max(0));
+        let max_height = max_height.max(min_height.max(0));
+
+        let hints = gtk::gdk::Geometry::new(
+            min_width.max(0),
+            min_height.max(0),
+            max_width,
+            max_height,
+            0,
+            0,
+            0,
+            0,
+            0.0,
+            0.0,
+            gtk::gdk::Gravity::NorthWest,
+        );
+
+        window.set_geometry_hints(
+            None::<&gtk::Widget>,
+            Some(&hints),
+            gtk::gdk::WindowHints::MIN_SIZE | gtk::gdk::WindowHints::MAX_SIZE,
+        );
+    }
+
     pub fn create(params: &PhotinoInitParams) -> bool {
         if gtk::init().is_err() {
             return false;
@@ -394,8 +437,15 @@ mod platform {
             window.set_default_size(params.width, params.height);
         }
 
-        if params.min_width > 0 || params.min_height > 0 {
-            window.set_size_request(params.min_width.max(0), params.min_height.max(0));
+        MINIMUM.with(|slot| slot.set((params.min_width, params.min_height)));
+        MAXIMUM.with(|slot| slot.set((params.max_width, params.max_height)));
+
+        if params.min_width > 0
+            || params.min_height > 0
+            || params.max_width > 0
+            || params.max_height > 0
+        {
+            apply_size_limits(&window);
         }
 
         if params.use_os_default_location == 0 && (params.left != 0 || params.top != 0) {
@@ -460,22 +510,59 @@ mod platform {
         view.connect_context_menu(|_, _, _, _| !CONTEXT_MENU.with(|slot| slot.get()));
         CONTEXT_MENU.with(|slot| slot.set(params.context_menu_enabled != 0));
 
-        if let Some(agent) = text(params.user_agent) {
-            let settings = webkit2gtk::WebViewExt::settings(&view).expect("webkit settings");
-            settings.set_user_agent(Some(&agent));
-        }
+        // The defaults WebKit ships with are narrower than what Photino promises: pages fail to
+        // load local files, write the clipboard or ask for a camera unless these are turned on.
+        // The constructor's flags are authoritative for the ones the managed side can set.
+        if let Some(settings) = webkit2gtk::WebViewExt::settings(&view) {
+            settings.set_allow_modal_dialogs(true);
+            settings.set_allow_top_navigation_to_data_urls(true);
+            settings
+                .set_allow_universal_access_from_file_urls(params.file_system_access_enabled != 0);
+            settings.set_allow_file_access_from_file_urls(params.file_system_access_enabled != 0);
+            settings.set_enable_back_forward_navigation_gestures(true);
+            settings.set_enable_media_capabilities(true);
+            settings.set_enable_mock_capture_devices(true);
+            settings.set_enable_page_cache(true);
+            settings.set_enable_webrtc(true);
+            settings.set_javascript_can_open_windows_automatically(true);
 
-        if params.dev_tools_enabled == 0 {
-            if let Some(settings) = webkit2gtk::WebViewExt::settings(&view) {
-                settings.set_enable_developer_extras(false);
+            settings.set_disable_web_security(params.web_security_enabled == 0);
+            settings.set_enable_developer_extras(params.dev_tools_enabled != 0);
+            settings.set_enable_media_stream(params.media_stream_enabled != 0);
+            settings.set_enable_smooth_scrolling(params.smooth_scrolling_enabled != 0);
+            settings.set_javascript_can_access_clipboard(
+                params.javascript_clipboard_access_enabled != 0,
+            );
+            settings.set_media_playback_requires_user_gesture(params.media_autoplay_enabled == 0);
+
+            if let Some(agent) = text(params.user_agent) {
+                settings.set_user_agent(Some(&agent));
             }
         }
 
-        if params.smooth_scrolling_enabled == 0 {
-            if let Some(settings) = webkit2gtk::WebViewExt::settings(&view) {
-                settings.set_enable_smooth_scrolling(false);
-            }
+        if let Some(manager) = webkit2gtk::WebViewExt::website_data_manager(&view) {
+            webkit2gtk::WebsiteDataManagerExt::set_tls_errors_policy(
+                &manager,
+                if params.ignore_certificate_errors_enabled != 0 {
+                    webkit2gtk::TLSErrorsPolicy::Ignore
+                } else {
+                    webkit2gtk::TLSErrorsPolicy::Fail
+                },
+            );
         }
+
+        // Permission requests (camera, microphone, location, …) are answered here instead of
+        // letting WebKit show a dialog the app cannot control.
+        GRANT_PERMISSIONS.with(|slot| slot.set(params.grant_browser_permissions != 0));
+        webkit2gtk::WebViewExt::connect_permission_request(&view, |_, request| {
+            if GRANT_PERMISSIONS.with(|slot| slot.get()) {
+                webkit2gtk::PermissionRequestExt::allow(request);
+            } else {
+                webkit2gtk::PermissionRequestExt::deny(request);
+            }
+
+            true
+        });
 
         if params.zoom > 0 {
             webkit2gtk::WebViewExt::set_zoom_level(&view, params.zoom as f64 / 100.0);
@@ -701,10 +788,14 @@ mod platform {
     }
 
     pub fn set_min_size(width: c_int, height: c_int) {
-        with(|window| window.window.set_size_request(width, height));
+        MINIMUM.with(|slot| slot.set((width, height)));
+        with(|window| apply_size_limits(&window.window));
     }
 
-    pub fn set_max_size(_width: c_int, _height: c_int) {}
+    pub fn set_max_size(width: c_int, height: c_int) {
+        MAXIMUM.with(|slot| slot.set((width, height)));
+        with(|window| apply_size_limits(&window.window));
+    }
 
     pub fn set_position(x: c_int, y: c_int) {
         with(|window| window.window.move_(x, y));
@@ -793,6 +884,17 @@ mod platform {
         });
     }
 
+    pub fn get_full_screen() -> bool {
+        with(|window| {
+            window
+                .window
+                .window()
+                .map(|gdk| gdk.state().contains(gtk::gdk::WindowState::FULLSCREEN))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+    }
+
     pub fn restore() {
         with(|window| window.window.present());
     }
@@ -826,11 +928,17 @@ mod platform {
     }
 
     pub fn screen_dpi() -> u32 {
+        // `resolution` is already in dots per inch, which is what the ABI reports on every
+        // platform; it is negative when the display does not say.
         with(|window| {
             gtk::prelude::GtkWindowExt::screen(&window.window)
                 .map(|screen| {
                     let dpi = screen.resolution();
-                    (dpi * 0.0254) as u32
+                    if dpi > 0.0 {
+                        dpi as u32
+                    } else {
+                        96
+                    }
                 })
                 .unwrap_or(96)
         })
@@ -1467,13 +1575,20 @@ mod platform {
     /// Moves the window to the middle of the monitor it is on.
     pub fn center() {
         with(|window| {
-            let Some(display) =
-                gtk::prelude::GtkWindowExt::screen(&window.window).map(|screen| screen.display())
-            else {
+            let Some(screen) = gtk::prelude::GtkWindowExt::screen(&window.window) else {
                 return;
             };
 
-            let Some(monitor) = display.primary_monitor() else {
+            // The monitor the window already sits on, so a second window does not jump to the
+            // primary display when it is opened elsewhere.
+            let display = screen.display();
+            let monitor = window
+                .window
+                .window()
+                .and_then(|gdk| display.monitor_at_window(&gdk))
+                .or_else(|| display.primary_monitor());
+
+            let Some(monitor) = monitor else {
                 return;
             };
 
@@ -1572,25 +1687,23 @@ mod platform {
                 let method_c = CString::new(method.as_bytes()).unwrap_or_default();
 
                 let Some(rich) = resource_handler() else {
-                    // SAFETY: the managed side reads its arguments during the call only.
-                    let answer = unsafe { legacy(uri_c.as_ptr(), ptr::null()) };
+                    // The managed side reads its arguments during the call only.
+                    let answer = legacy(uri_c.as_ptr(), ptr::null());
                     finish_scheme(&request, answer);
                     return;
                 };
 
                 let id = next_resource_id();
 
-                // SAFETY: the managed side reads its arguments during the call only.
-                let answer = unsafe {
-                    rich(
-                        id,
-                        uri_c.as_ptr(),
-                        method_c.as_ptr(),
-                        ptr::null(),
-                        body.as_ptr(),
-                        body.len(),
-                    )
-                };
+                // The managed side reads its arguments during the call only.
+                let answer = rich(
+                    id,
+                    uri_c.as_ptr(),
+                    method_c.as_ptr(),
+                    ptr::null(),
+                    body.as_ptr(),
+                    body.len(),
+                );
 
                 if answer.is_null() {
                     // The managed side answers later; the request waits for it.

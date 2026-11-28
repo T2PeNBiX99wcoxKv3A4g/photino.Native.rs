@@ -37,6 +37,11 @@ pub struct Window {
     /// The AppUserModelID toasts are attributed to: the constructor's id, or the window title.
     pub app_id: String,
     pub icon: Option<String>,
+    /// Whether the window is covering its monitor as a borderless popup.
+    pub fullscreen: bool,
+    /// The style and frame a full-screen window goes back to.
+    pub windowed_style: WINDOW_STYLE,
+    pub windowed_rect: RECT,
 }
 
 /// The window and its WebView2 objects. Every WebView2 call is made on the thread that owns the
@@ -422,6 +427,17 @@ unsafe impl Sync for EnvironmentSlot {}
 
 static ENVIRONMENT: Mutex<EnvironmentSlot> = Mutex::new(EnvironmentSlot(None));
 
+/// The fixed-version WebView2 runtime path, set before the window is created.
+static RUNTIME_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+/// Remembers the WebView2 runtime a fixed-version deployment ships, which the environment is
+/// created with. It only applies to environments created afterwards.
+pub fn set_webview2_runtime_path(path: &str) {
+    if let Ok(mut slot) = RUNTIME_PATH.lock() {
+        *slot = (!path.is_empty()).then(|| path.to_string());
+    }
+}
+
 /// The window waiting for the environment. The environment can finish before or after the window
 /// exists, so both orders have to work.
 struct WaitingSlot(Option<(HWND, WebViewConfig)>);
@@ -476,6 +492,11 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
     // SAFETY: this is the entry point for everything above.
     unsafe {
         let folder = HSTRING::from(folder.as_str());
+        let runtime = RUNTIME_PATH
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(HSTRING::from);
 
         let options = webview2_com::CoreWebView2EnvironmentOptions::default();
 
@@ -504,8 +525,13 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
         }
 
         let options: ICoreWebView2EnvironmentOptions = options.into();
+        let browser_executable = runtime
+            .as_ref()
+            .map(|path| PCWSTR::from_raw(path.as_ptr()))
+            .unwrap_or_else(PCWSTR::null);
+
         let result = CreateCoreWebView2EnvironmentWithOptions(
-            PCWSTR::null(),
+            browser_executable,
             &folder,
             Some(&options),
             &handler,
@@ -1137,11 +1163,13 @@ pub fn create(params: &PhotinoInitParams) -> bool {
             params.height.max(1)
         };
 
-        let style = if params.chromeless != 0 || params.full_screen != 0 {
+        let fullscreen = params.full_screen != 0;
+        let windowed_style = if params.chromeless != 0 {
             WS_POPUP
         } else {
             WS_OVERLAPPEDWINDOW
         };
+        let style = if fullscreen { WS_POPUP } else { windowed_style };
 
         let extended = if params.transparent != 0 {
             WS_EX_LAYERED
@@ -1180,10 +1208,21 @@ pub fn create(params: &PhotinoInitParams) -> bool {
                 maximum: (params.max_width, params.max_height),
                 app_id,
                 icon: text(params.window_icon_file),
+                fullscreen,
+                windowed_style,
+                windowed_rect: RECT {
+                    left: params.left,
+                    top: params.top,
+                    right: params.left + width,
+                    bottom: params.top + height,
+                },
             }));
         }
 
-        if params.center_on_initialize != 0 {
+        if fullscreen {
+            cover_monitor(hwnd);
+            mark("create: full screen");
+        } else if params.center_on_initialize != 0 {
             center();
             mark("create: centered");
         }
@@ -1386,6 +1425,23 @@ pub fn set_min_size(width: c_int, height: c_int) {
 
 pub fn set_max_size(width: c_int, height: c_int) {
     with_mut(|window| window.maximum = (width, height));
+
+    // A window that is already larger than the new limit has to be brought back under it.
+    let (current_width, current_height) = get_size();
+    let target_width = if width > 0 {
+        current_width.min(width)
+    } else {
+        current_width
+    };
+    let target_height = if height > 0 {
+        current_height.min(height)
+    } else {
+        current_height
+    };
+
+    if (target_width, target_height) != (current_width, current_height) {
+        set_size(target_width, target_height);
+    }
 }
 
 pub fn set_position(x: c_int, y: c_int) {
@@ -1426,15 +1482,27 @@ pub fn set_resizable(resizable: bool) {
         return;
     };
 
-    let mut style = WS_OVERLAPPEDWINDOW;
-
-    if resizable {
-        style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-    }
-
-    // SAFETY: changing this window's style.
+    // SAFETY: changing this window's style. The current style is kept, so a chromeless or
+    // full-screen window does not grow a title bar when this is called.
     unsafe {
-        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+        let current = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let frame = WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+        let style = if resizable {
+            current | frame
+        } else {
+            current & !frame
+        };
+
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -1510,11 +1578,87 @@ pub fn get_maximized() -> bool {
 }
 
 pub fn set_full_screen(full: bool) {
-    if let Some(hwnd) = hwnd() {
-        // SAFETY: showing this window in another state.
-        unsafe {
-            let _ = ShowWindow(hwnd, if full { SW_MAXIMIZE } else { SW_RESTORE });
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    let Some((is_full, style, rect)) = with(|window| {
+        (
+            window.fullscreen,
+            window.windowed_style,
+            window.windowed_rect,
+        )
+    }) else {
+        return;
+    };
+
+    if is_full == full {
+        return;
+    }
+
+    // SAFETY: the window is live and these calls change only this window.
+    unsafe {
+        if full {
+            let mut current = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut current);
+            let current_style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+
+            with_mut(|window| {
+                window.fullscreen = true;
+                window.windowed_style = current_style;
+                window.windowed_rect = current;
+            });
+
+            // A borderless popup over the monitor, which is what the managed side expects a
+            // full-screen window to be: no title bar and no taskbar over it.
+            let style = WINDOW_STYLE((current_style.0 | WS_POPUP.0) & !WS_OVERLAPPEDWINDOW.0);
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+            cover_monitor(hwnd);
+        } else {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+
+            with_mut(|window| window.fullscreen = false);
         }
+    }
+}
+
+pub fn get_full_screen() -> bool {
+    with(|window| window.fullscreen).unwrap_or(false)
+}
+
+/// Stretches the window over the monitor it is on, keeping the frame out of the way.
+fn cover_monitor(hwnd: HWND) {
+    // SAFETY: reading the monitor around this window and moving the window there.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+
+        let area = info.rcMonitor;
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_FRAMECHANGED,
+        );
     }
 }
 

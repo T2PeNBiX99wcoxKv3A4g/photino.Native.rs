@@ -54,7 +54,6 @@ mod x11 {
     #[link(name = "X11")]
     extern "C" {
         fn XOpenDisplay(name: *const c_char) -> *mut Display;
-        fn XCloseDisplay(display: *mut Display) -> c_int;
         fn XDefaultRootWindow(display: *mut Display) -> Window;
         fn XStringToKeysym(name: *const c_char) -> c_ulong;
         fn XKeysymToKeycode(display: *mut Display, keysym: c_ulong) -> u8;

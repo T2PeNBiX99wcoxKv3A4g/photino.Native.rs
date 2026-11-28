@@ -1063,6 +1063,12 @@ pub fn set_full_screen(full: bool) {
     }
 }
 
+pub fn get_full_screen() -> bool {
+    window()
+        .map(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen))
+        .unwrap_or(false)
+}
+
 pub fn restore() {
     let Some(window) = window() else {
         return;

@@ -14,10 +14,10 @@ wired, but has only been built by CI, never run.
 
 | Area | Linux | Windows | macOS |
 |---|---|---|---|
-| Window, title, size, position, resizable, topmost, min/max | done | done | done |
+| Window, title, size, position, resizable, topmost, min/max, full screen | done | done | done |
 | Native window handle for the managed side | done | done | n/a |
 | WebView, navigation, scripts, web messages | done | done | done |
-| Window icons, zoom, dpi, monitors, dragging, centring | done | done | partial |
+| Window icons, zoom, dpi, monitors, dragging, centring | done | done | done, no icons |
 | Native dialogs (open/save/folder/message) | done | done | done |
 | Custom schemes, answered by managed code | done | done | done |
 | Notifications, and the click an action reports | done | done | shown, no click |
@@ -28,9 +28,20 @@ wired, but has only been built by CI, never run.
 | Tray icon and its menu | done | done | done |
 | Global hot keys | X11 and portal | done | monitor |
 
-macOS has no window icons, and the zoom value is remembered rather than read back from the web
-view. AppKit has no "begin resize" call, so `StartResizing` on macOS follows the mouse itself while
-the button is held — the only part of the macOS backend written without a Mac to try it on.
+The Linux backend applies the browser flags the managed side passes — file access, web security,
+clipboard, media stream and autoplay, certificate errors and permission requests — to WebKitGTK
+settings, so a page does not have to behave differently from the Windows build.
+
+Full screen is a real full-screen window on every platform: Windows swaps a borderless
+`WS_POPUP` over the monitor instead of only maximizing, and `FullScreen` reads the live state
+back, so leaving it works. macOS has no window icons (the application icon is used), and the zoom
+value is remembered rather than read back from the web view. AppKit has no "begin resize" call, so
+`StartResizing` on macOS follows the mouse itself while the button is held — the only part of the
+macOS backend written without a Mac to try it on.
+
+`Win32SetWebView2Path` is honoured: the path is remembered and passed to
+`CreateCoreWebView2EnvironmentWithOptions`, which is what a fixed-version WebView2 deployment
+needs.
 
 A notification can carry an action: `Photino_ShowNotificationEx` puts it in the toast, listens for
 the click and calls the managed side back with it, and on Linux it is the notification daemon's
@@ -65,7 +76,10 @@ src/windows/notifications.rs  the toast, its app id and the click it reports
 src/windows/shortcuts.rs   shell links: writing one, and reading its target and app id
 src/windows/tray.rs        the notification-area icon and its menu
 src/windows/hotkeys.rs     global hot keys, queued until the window exists
+src/linux/hotkeys.rs       X11 grabs and the desktop portal's GlobalShortcuts
 src/macos.rs               the window, WKWebView, window calls
+src/macos/tray.rs          the status-bar item and its menu
+src/macos/hotkeys.rs       the AppKit event monitor behind global hot keys
 ```
 
 
