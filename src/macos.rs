@@ -522,6 +522,9 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         return false;
     };
 
+    // The window setting applies until the managed side configures notifications.
+    NOTIFICATION_ENABLED.with(|slot| slot.set(params.notifications_enabled != 0));
+
     if let Ok(mut slot) = MAIN_THREAD.lock() {
         *slot = Some(std::thread::current().id());
     }
@@ -1481,6 +1484,15 @@ pub fn show_message(title: &str, text: &str, buttons: c_int, icon: c_int) -> c_i
     }
 }
 
+pub fn configure_notifications(app_id: &str, icon: &str, enabled: bool) {
+    let _ = (app_id, icon);
+    NOTIFICATION_ENABLED.with(|slot| slot.set(enabled));
+}
+
+thread_local! {
+    static NOTIFICATION_ENABLED: Cell<bool> = const { Cell::new(true) };
+}
+
 pub fn show_notification(title: &str, body: &str) {
     let _ = show_notification_ex(title, body, "", "", "", "", None);
 }
@@ -1497,6 +1509,10 @@ pub fn show_notification_ex(
     // UserNotifications needs an application bundle with an identifier, which an unbundled binary
     // does not have. `osascript` goes through the same notification centre and works either way,
     // but it cannot report a click back.
+    if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {
+        return false;
+    }
+
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
         escape_applescript(body),

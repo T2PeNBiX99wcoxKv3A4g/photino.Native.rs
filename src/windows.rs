@@ -34,7 +34,6 @@ pub struct Window {
     pub maximum: (c_int, c_int),
     /// The AppUserModelID toasts are attributed to: the constructor's id, or the window title.
     pub app_id: String,
-    pub notifications: bool,
     pub icon: Option<String>,
 }
 
@@ -71,7 +70,6 @@ static INVOKE_WAITERS: std::sync::LazyLock<
 static INVOKE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const WM_INVOKE: u32 = WM_USER + 2;
 const WM_SEND_MESSAGE: u32 = WM_USER + 3;
-const WM_NOTIFY: u32 = WM_USER + 4;
 
 fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
     let guard = CURRENT.lock().ok()?;
@@ -208,12 +206,6 @@ unsafe extern "system" fn wnd_proc(
                     callback(rect.left, rect.top);
                 }
             }
-            LRESULT(0)
-        }
-        WM_NOTIFY => {
-            // SAFETY: the boxed notification was handed over by show_notification_ex.
-            let notification = unsafe { Box::from_raw(lparam.0 as *mut notifications::Notification) };
-            notifications::show_toast(&notification);
             LRESULT(0)
         }
         WM_INVOKE => {
@@ -954,6 +946,9 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         );
         mark("create: environment requested");
 
+        // The window's own setting applies until the managed side configures notifications.
+        notifications::seed(params.notifications_enabled != 0);
+
         let title = text(params.title).unwrap_or_else(|| "Photino".into());
         let app_id = text(params.notification_registration_id)
             .filter(|id| !id.is_empty())
@@ -1011,7 +1006,6 @@ pub fn create(params: &PhotinoInitParams) -> bool {
                 minimum: (params.min_width, params.min_height),
                 maximum: (params.max_width, params.max_height),
                 app_id,
-                notifications: params.notifications_enabled != 0,
                 icon: text(params.window_icon_file),
             }));
         }
@@ -1737,6 +1731,10 @@ mod notifications;
 mod shortcuts;
 
 pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file};
+
+pub fn configure_notifications(app_id: &str, icon: &str, enabled: bool) {
+    notifications::configure(app_id, icon, enabled);
+}
 
 pub fn show_notification(title: &str, body: &str) {
     let _ = notifications::show_notification_ex(notifications::Notification::plain(title, body));

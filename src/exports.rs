@@ -104,6 +104,8 @@ mod unsupported {
     }
     pub fn show_notification(_title: &str, _body: &str) {}
 
+    pub fn configure_notifications(_app_id: &str, _icon: &str, _enabled: bool) {}
+
     pub fn show_notification_ex(
         _title: &str,
         _body: &str,
@@ -488,6 +490,18 @@ pub extern "C" fn Photino_ShowNotification(
     body: *const c_char,
 ) {
     host::show_notification(&string(title), &string(body));
+}
+
+/// Sets what notifications are attributed to, the icon they show, and whether they are allowed.
+/// The managed side calls this before the first notification; the window is not needed.
+#[no_mangle]
+pub extern "C" fn Photino_ConfigureNotifications(
+    _instance: *mut c_void,
+    app_id: *const c_char,
+    icon: *const c_char,
+    enabled: u8,
+) {
+    host::configure_notifications(&string(app_id), &string(icon), enabled != 0);
 }
 
 /// Shows a notification with the extras a plain one does not carry: an action that comes back

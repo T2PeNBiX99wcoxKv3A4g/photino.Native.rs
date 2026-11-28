@@ -228,6 +228,11 @@ mod platform {
 
         /// Whether the web view may open its own context menu.
         static CONTEXT_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+
+        /// What notifications are attributed to, and whether they are allowed.
+        static NOTIFICATION_APP_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+        static NOTIFICATION_ICON: RefCell<Option<String>> = const { RefCell::new(None) };
+        static NOTIFICATION_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
@@ -246,6 +251,9 @@ mod platform {
         if gtk::init().is_err() {
             return false;
         }
+
+        // The window setting applies until the managed side configures notifications.
+        NOTIFICATION_ENABLED.with(|slot| slot.set(params.notifications_enabled != 0));
 
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.set_decorated(params.chromeless == 0);
@@ -1012,6 +1020,21 @@ pub fn start_dragging() {
         answer
     }
 
+    pub fn configure_notifications(app_id: &str, icon: &str, enabled: bool) {
+        NOTIFICATION_APP_ID.with(|slot| *slot.borrow_mut() = Some(app_id.to_string()));
+        NOTIFICATION_ICON.with(|slot| *slot.borrow_mut() = Some(icon.to_string()));
+        NOTIFICATION_ENABLED.with(|slot| slot.set(enabled));
+    }
+
+    /// The name a notification is attributed to: the configured id, or the window's when there is
+    /// no configuration at all.
+    fn notification_app_id() -> Option<String> {
+        NOTIFICATION_APP_ID
+            .with(|slot| slot.borrow().clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| with(|window| window.title.clone()))
+    }
+
     pub fn show_notification(title: &str, body: &str) {
         show_notification_ex(title, body, "", "", "", "", None);
     }
@@ -1025,16 +1048,28 @@ pub fn start_dragging() {
         _attribution: &str,
         callback: Option<NotificationCallback>,
     ) -> bool {
+        if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {
+            return false;
+        }
+
         let title = title.to_string();
         let body = body.to_string();
         let action = action.to_string();
         let button = button.to_string();
-        let image = image.to_string();
+        let image = NOTIFICATION_ICON
+            .with(|slot| slot.borrow().clone())
+            .filter(|icon| !icon.is_empty())
+            .unwrap_or_else(|| image.to_string());
+        let app_id = notification_app_id();
 
         // The call goes over D-Bus, which must not run on the GTK loop.
         std::thread::spawn(move || {
             let mut notification = notify_rust::Notification::new();
             notification.summary(&title).body(&body);
+
+            if let Some(app_id) = app_id.filter(|id| !id.is_empty()) {
+                notification.appname(&app_id);
+            }
 
             if !image.is_empty() {
                 notification.icon(&image);
