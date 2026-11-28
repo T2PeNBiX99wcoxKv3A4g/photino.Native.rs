@@ -57,3 +57,22 @@ jobs:
         with:
           name: Photino.Native-windows-x64
           path: Photino.Native.dll
+
+  macos:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Name the library the way Photino.NET loads it
+        run: cp target/release/libphotino_native.dylib Photino.Native.dylib
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Photino.Native-macos
+          path: Photino.Native.dylib

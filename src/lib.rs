@@ -161,6 +161,10 @@ pub fn update_settings(change: impl FnOnce(&mut Settings)) {
 #[path = "windows.rs"]
 mod windows_backend;
 
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod macos_backend;
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;

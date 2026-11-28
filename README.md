@@ -8,21 +8,33 @@ library and every application built on it keep working unchanged.
 
 ## State
 
-Linux is the first backend and runs: this app's picker window opens, loads its page and talks to
-the managed side over the same message bridge.
+Linux and Windows are running: Yet Another File Manager's picker window opens, loads its page,
+renders it and talks to the managed side over the same message bridge. macOS compiles and is
+wired, but has only been built by CI, never run.
 
-| Area | State |
-|---|---|
-| Window, title, size, position, resizable, topmost, min/max | done |
-| WebView, navigation, scripts, web messages, custom schemes | done |
-| Window icons, zoom, dpi, monitors, dragging | done |
-| Maximized/minimized/restored callbacks | not wired |
-| Native dialogs (open/save/folder/message) | stubs |
-| Notifications | stub |
-| Windows and macOS backends | not started |
+| Area | Linux | Windows | macOS |
+|---|---|---|---|
+| Window, title, size, position, resizable, topmost, min/max | done | done | done |
+| WebView, navigation, scripts, web messages | done | done | done |
+| Window icons, zoom, dpi, monitors, dragging, centring | done | done | partial |
+| Native dialogs (open/save/folder/message) | done | done | done |
+| Custom schemes | done | not routed | not routed |
+| Notifications | done | not routed | not routed |
+| Maximized/minimized/restored callbacks | not wired | not wired | not wired |
+
+macOS has no window icons, and the zoom value is remembered rather than read back from the web
+view.
 
 `Photino_Invoke` blocks until the main loop ran the work, which is what keeps the managed delegate
 alive for the duration of the call; a call from the main thread runs it directly.
+
+Two details of the ABI are easy to get wrong, and both cost time once already:
+
+- Managed arguments are UTF-8 on every platform (`StringMarshalling.Utf8`, and `CharSet.Ansi` is
+  UTF-8 on .NET too), but strings returned to the managed side and the callback parameters are
+  UTF-16 on Windows (`CharSet.Auto`) and UTF-8 elsewhere.
+- No lock may be held while calling into the native window, because a move or a resize sends a
+  message back into the window procedure on the same thread.
 
 ## Build
 
@@ -32,6 +44,20 @@ Linux needs GTK 3 and WebKitGTK 4.1 development files:
 sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev
 cargo build --release
 cp target/release/libphotino_native.so Photino.Native.so
+```
+
+Windows:
+
+```
+cargo build --release
+copy target\release\photino_native.dll Photino.Native.dll
+```
+
+macOS:
+
+```
+cargo build --release
+cp target/release/libphotino_native.dylib Photino.Native.dylib
 ```
 
 The result replaces the `Photino.Native` library that `Photino.NET` loads.

@@ -1,0 +1,949 @@
+// macOS backend: an NSWindow and a WKWebView behind the same ABI as the other platforms.
+
+use std::cell::RefCell;
+use std::ffi::{c_int, c_void};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
+    NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSFloatingWindowLevel, NSNormalWindowLevel,
+    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSView, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    ns_string, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSURL, NSURLRequest,
+};
+use objc2_web_kit::{
+    WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+};
+
+use crate::*;
+
+extern "C" {
+    fn dispatch_get_main_queue() -> *mut c_void;
+    fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+}
+
+struct Callbacks {
+    closing: Option<ClosingCallback>,
+    focus_in: Option<VoidCallback>,
+    focus_out: Option<VoidCallback>,
+    resized: Option<SizeCallback>,
+    moved: Option<SizeCallback>,
+    web_message: Option<MessageCallback>,
+}
+
+static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
+static MAIN_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+thread_local! {
+    static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+    static WEBVIEW: RefCell<Option<Retained<WKWebView>>> = const { RefCell::new(None) };
+    static TITLE: RefCell<String> = const { RefCell::new(String::new()) };
+    static ZOOM: std::cell::Cell<c_int> = const { std::cell::Cell::new(100) };
+    static MINIMUM: std::cell::Cell<(c_int, c_int)> = const { std::cell::Cell::new((0, 0)) };
+    static MAXIMUM: std::cell::Cell<(c_int, c_int)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn on_main_thread() -> bool {
+    let Ok(guard) = MAIN_THREAD.lock() else {
+        return false;
+    };
+
+    *guard == Some(std::thread::current().id())
+}
+
+fn window() -> Option<Retained<NSWindow>> {
+    WINDOW.with(|slot| slot.borrow().clone())
+}
+
+fn webview() -> Option<Retained<WKWebView>> {
+    WEBVIEW.with(|slot| slot.borrow().clone())
+}
+
+fn closing_allowed() -> bool {
+    if let Ok(guard) = CALLBACKS.lock() {
+        if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.closing) {
+            return callback() != 0;
+        }
+    }
+
+    true
+}
+
+fn on_web_message(message: &str) {
+    if let Ok(guard) = CALLBACKS.lock() {
+        if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.web_message) {
+            if let Ok(text) = std::ffi::CString::new(message) {
+                callback(text.as_ptr());
+            }
+        }
+    }
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if (character as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", character as u32)),
+            character => out.push(character),
+        }
+    }
+
+    out
+}
+
+fn dispatch(message: &str) -> String {
+    format!("window.__dispatchMessageCallback(\"{}\");", escape(message))
+}
+
+/// The shim the managed side expects: the same `window.external` object the other platforms make,
+/// with the `external` script message handler behind it.
+const BRIDGE: &str = "window.__receiveMessageCallbacks = [];\
+window.__dispatchMessageCallback = function(message) {\
+    window.__receiveMessageCallbacks.forEach(function(callback) { callback(message); });\
+};\
+window.external = {\
+    sendMessage: function(message) { window.webkit.messageHandlers.external.postMessage(message); },\
+    receiveMessage: function(callback) { window.__receiveMessageCallbacks.push(callback); }\
+};";
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PhotinoMessageHandler"]
+    struct MessageHandler;
+
+    unsafe impl NSObjectProtocol for MessageHandler {}
+
+    unsafe impl WKScriptMessageHandler for MessageHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        unsafe fn received(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            let body = message.body();
+
+            if let Ok(text) = body.downcast::<NSString>() {
+                on_web_message(&text.to_string());
+            }
+        }
+    }
+);
+
+impl MessageHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm);
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PhotinoWindowDelegate"]
+    struct WindowDelegate;
+
+    unsafe impl NSObjectProtocol for WindowDelegate {}
+
+    unsafe impl NSWindowDelegate for WindowDelegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _sender: &NSWindow) -> bool {
+            closing_allowed()
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn did_resize(&self, notification: &NSNotification) {
+            let Some(window) = notification.object().and_then(|object| object.downcast::<NSWindow>().ok()) else {
+                return;
+            };
+
+            let size = window.contentRectForFrameRect(window.frame()).size;
+
+            if let Ok(guard) = CALLBACKS.lock() {
+                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.resized) {
+                    callback(size.width as c_int, size.height as c_int);
+                }
+            }
+        }
+
+        #[unsafe(method(windowDidMove:))]
+        fn did_move(&self, notification: &NSNotification) {
+            let Some(window) = notification.object().and_then(|object| object.downcast::<NSWindow>().ok()) else {
+                return;
+            };
+
+            let (x, y) = window_position(&window);
+
+            if let Ok(guard) = CALLBACKS.lock() {
+                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.moved) {
+                    callback(x, y);
+                }
+            }
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn did_become_key(&self, _notification: &NSNotification) {
+            if let Ok(guard) = CALLBACKS.lock() {
+                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.focus_in) {
+                    callback();
+                }
+            }
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn did_resign_key(&self, _notification: &NSNotification) {
+            if let Ok(guard) = CALLBACKS.lock() {
+                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.focus_out) {
+                    callback();
+                }
+            }
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn will_close(&self, _notification: &NSNotification) {
+            // SAFETY: the application is on the main thread with us.
+            NSApplication::sharedApplication(self.mtm()).stop(None);
+        }
+    }
+);
+
+impl WindowDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm);
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+thread_local! {
+    static DELEGATES: RefCell<Vec<Retained<WindowDelegate>>> = const { RefCell::new(Vec::new()) };
+    static HANDLERS: RefCell<Vec<Retained<MessageHandler>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The height of the main screen, so the top-left coordinates the managed side uses can be turned
+/// into the bottom-left ones Cocoa works in.
+fn screen_height(mtm: MainThreadMarker) -> f64 {
+    NSScreen::mainScreen(mtm).map(|screen| screen.frame().size.height).unwrap_or(0.0)
+}
+
+fn window_position(window: &NSWindow) -> (c_int, c_int) {
+    let frame = window.frame();
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let top = screen_height(mtm) - frame.origin.y - frame.size.height;
+    (frame.origin.x as c_int, top as c_int)
+}
+
+fn style_mask(resizable: bool, title_bar: bool) -> NSWindowStyleMask {
+    let mut mask = NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
+
+    if title_bar {
+        mask |= NSWindowStyleMask::Titled;
+    }
+
+    if resizable {
+        mask |= NSWindowStyleMask::Resizable;
+    }
+
+    mask
+}
+
+pub fn create(params: &PhotinoInitParams) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+
+    if let Ok(mut slot) = MAIN_THREAD.lock() {
+        *slot = Some(std::thread::current().id());
+    }
+
+    if let Ok(mut guard) = CALLBACKS.lock() {
+        *guard = Some(Callbacks {
+            closing: params.closing_handler,
+            focus_in: params.focus_in_handler,
+            focus_out: params.focus_out_handler,
+            resized: params.resized_handler,
+            moved: params.moved_handler,
+            web_message: params.web_message_received_handler,
+        });
+    }
+
+    let title = text(params.title).unwrap_or_else(|| "Photino".into());
+    let width = if params.use_os_default_size != 0 { 800.0 } else { params.width.max(1) as f64 };
+    let height = if params.use_os_default_size != 0 { 600.0 } else { params.height.max(1) as f64 };
+    let left = params.left as f64;
+    let top = params.top as f64;
+
+    let screen = screen_height(mtm);
+    let origin = NSPoint::new(left, screen - top - height);
+
+    // SAFETY: the window is created on the main thread and released when the application ends.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(origin, NSSize::new(width, height)),
+            style_mask(params.resizable != 0, params.chromeless == 0),
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str(&title));
+    window.setLevel(if params.topmost != 0 { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+
+    if params.min_width > 0 || params.min_height > 0 {
+        MINIMUM.with(|slot| slot.set((params.min_width.max(0), params.min_height.max(0))));
+        window.setContentMinSize(NSSize::new(params.min_width.max(0) as f64, params.min_height.max(0) as f64));
+    }
+
+    if params.max_width > 0 || params.max_height > 0 {
+        MAXIMUM.with(|slot| slot.set((params.max_width.max(0), params.max_height.max(0))));
+        window.setContentMaxSize(NSSize::new(params.max_width.max(0) as f64, params.max_height.max(0) as f64));
+    }
+
+    let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+    let controller = unsafe { WKUserContentController::new(mtm) };
+    let handler = MessageHandler::new(mtm);
+
+    unsafe { controller.addScriptMessageHandler_name(ProtocolObject::from_ref(&*handler), ns_string!("external")) };
+
+    let script = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(BRIDGE),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        )
+    };
+
+    unsafe { controller.addUserScript(&script) };
+    unsafe { configuration.setUserContentController(&controller) };
+
+    let frame = window.contentRectForFrameRect(window.frame());
+    let webview = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration) };
+
+    webview.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+
+    if let Some(agent) = text(params.user_agent) {
+        // SAFETY: setting the user agent before the first load.
+        unsafe { webview.setCustomUserAgent(Some(&NSString::from_str(&agent))) };
+    }
+
+    window.setContentView(Some(&webview));
+
+    match (text(params.start_url), text(params.start_string)) {
+        (Some(url), _) => {
+            if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
+                let request = NSURLRequest::requestWithURL(&url);
+                // SAFETY: loading a request the web view owns.
+                unsafe { webview.loadRequest(&request) };
+            }
+        }
+        (None, Some(html)) => {
+            // SAFETY: loading a string the web view copies.
+            unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(&html), None) };
+        }
+        _ => {
+            // SAFETY: same as above.
+            unsafe { webview.loadHTMLString_baseURL(ns_string!("<html>Photino</html>"), None) };
+        }
+    }
+
+    if params.zoom > 0 && params.zoom != 100 {
+        // SAFETY: setting the zoom of a live web view.
+        unsafe { webview.setPageZoom(params.zoom as f64 / 100.0) };
+    }
+
+    ZOOM.with(|slot| slot.set(params.zoom.max(100)));
+
+    HANDLERS.with(|slot| slot.borrow_mut().push(handler));
+    DELEGATES.with(|slot| slot.borrow_mut().push(WindowDelegate::new(mtm)));
+
+    if let Some(delegate) = DELEGATES.with(|slot| slot.borrow().last().cloned()) {
+        window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    }
+
+    TITLE.with(|slot| *slot.borrow_mut() = title);
+    WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
+    WEBVIEW.with(|slot| *slot.borrow_mut() = Some(webview));
+
+    if params.center_on_initialize != 0 {
+        window.center();
+    }
+
+    if params.maximized != 0 {
+        window.zoom(None);
+    }
+
+    if params.minimized != 0 {
+        window.miniaturize(None);
+    }
+
+    if params.full_screen != 0 {
+        window.toggleFullScreen(None);
+    }
+
+    window.makeKeyAndOrderFront(None);
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+
+    true
+}
+
+pub fn destroy() {
+    if let Some(window) = window() {
+        window.close();
+    }
+}
+
+pub fn run() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    NSApplication::sharedApplication(mtm).run();
+}
+
+pub fn navigate_to_url(url: &str) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
+        let request = NSURLRequest::requestWithURL(&url);
+        // SAFETY: loading a request the web view owns.
+        unsafe { webview.loadRequest(&request) };
+    }
+}
+
+pub fn navigate_to_string(content: &str) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: loading a string the web view copies.
+    unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(content), None) };
+}
+
+pub fn send_web_message(message: &str) {
+    if on_main_thread() {
+        if let Some(webview) = webview() {
+            // SAFETY: evaluating on the main thread, where the web view lives.
+            unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(&dispatch(message)), None) };
+        }
+        return;
+    }
+
+    let script = dispatch(message);
+    let context: Box<String> = Box::new(script);
+
+    // SAFETY: the queue copies nothing; the box is handed over and freed by the trampoline.
+    unsafe { dispatch_async_f(dispatch_get_main_queue(), Box::into_raw(context).cast(), run_script) };
+}
+
+extern "C" fn run_script(context: *mut c_void) {
+    // SAFETY: the context came from Box::into_raw in send_web_message.
+    let script = *unsafe { Box::from_raw(context as *mut String) };
+
+    if let Some(webview) = webview() {
+        // SAFETY: this runs on the main thread, where the web view lives.
+        unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+    }
+}
+
+pub fn execute_script(script: &str) -> bool {
+    let Some(webview) = webview() else {
+        return false;
+    };
+
+    // SAFETY: evaluating on the main thread, where the web view lives.
+    unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(script), None) };
+
+    true
+}
+
+pub fn invoke(action: Action) {
+    if on_main_thread() {
+        action();
+        return;
+    }
+
+    let (sender, receiver) = channel();
+    let context: Box<(Action, Sender<()>)> = Box::new((action, sender));
+
+    // SAFETY: the box is handed to the main queue, which runs the trampoline below.
+    unsafe { dispatch_async_f(dispatch_get_main_queue(), Box::into_raw(context).cast(), run_action) };
+
+    let _ = receiver.recv();
+}
+
+extern "C" fn run_action(context: *mut c_void) {
+    // SAFETY: the context came from Box::into_raw in invoke.
+    let (action, done) = *unsafe { Box::from_raw(context as *mut (Action, Sender<()>)) };
+
+    action();
+    let _ = done.send(());
+}
+
+pub fn set_title(title: &str) {
+    TITLE.with(|slot| *slot.borrow_mut() = title.to_string());
+
+    if let Some(window) = window() {
+        window.setTitle(&NSString::from_str(title));
+    }
+}
+
+pub fn get_title() -> String {
+    TITLE.with(|slot| slot.borrow().clone())
+}
+
+pub fn set_size(width: c_int, height: c_int) {
+    if let Some(window) = window() {
+        window.setContentSize(NSSize::new(width as f64, height as f64));
+    }
+}
+
+pub fn set_min_size(width: c_int, height: c_int) {
+    MINIMUM.with(|slot| slot.set((width, height)));
+
+    if let Some(window) = window() {
+        window.setContentMinSize(NSSize::new(width as f64, height as f64));
+    }
+}
+
+pub fn set_max_size(width: c_int, height: c_int) {
+    MAXIMUM.with(|slot| slot.set((width, height)));
+
+    if let Some(window) = window() {
+        window.setContentMaxSize(NSSize::new(width as f64, height as f64));
+    }
+}
+
+pub fn set_position(x: c_int, y: c_int) {
+    let Some(window) = window() else {
+        return;
+    };
+
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let frame = window.frame();
+    let top = screen_height(mtm) - frame.size.height;
+
+    window.setFrameTopLeftPoint(NSPoint::new(x as f64, top - y as f64));
+}
+
+pub fn get_size() -> (c_int, c_int) {
+    let Some(window) = window() else {
+        return (0, 0);
+    };
+
+    let size = window.contentRectForFrameRect(window.frame()).size;
+    (size.width as c_int, size.height as c_int)
+}
+
+pub fn get_position() -> (c_int, c_int) {
+    let Some(window) = window() else {
+        return (0, 0);
+    };
+
+    window_position(&window)
+}
+
+pub fn set_resizable(resizable: bool) {
+    let Some(window) = window() else {
+        return;
+    };
+
+    let mut mask = window.styleMask();
+
+    if resizable {
+        mask |= NSWindowStyleMask::Resizable;
+    } else {
+        mask &= !NSWindowStyleMask::Resizable;
+    }
+
+    window.setStyleMask(mask);
+}
+
+pub fn get_resizable() -> bool {
+    window()
+        .map(|window| window.styleMask().contains(NSWindowStyleMask::Resizable))
+        .unwrap_or(false)
+}
+
+pub fn set_topmost(topmost: bool) {
+    if let Some(window) = window() {
+        window.setLevel(if topmost { NSFloatingWindowLevel } else { NSNormalWindowLevel });
+    }
+}
+
+pub fn get_topmost() -> bool {
+    window().map(|window| window.level() == NSFloatingWindowLevel).unwrap_or(false)
+}
+
+pub fn set_minimized(minimized: bool) {
+    let Some(window) = window() else {
+        return;
+    };
+
+    if minimized {
+        window.miniaturize(None);
+    } else {
+        window.deminiaturize(None);
+    }
+}
+
+pub fn get_minimized() -> bool {
+    window().map(|window| window.isMiniaturized()).unwrap_or(false)
+}
+
+pub fn set_maximized(maximized: bool) {
+    let Some(window) = window() else {
+        return;
+    };
+
+    if window.isZoomed() != maximized {
+        window.zoom(None);
+    }
+}
+
+pub fn get_maximized() -> bool {
+    window().map(|window| window.isZoomed()).unwrap_or(false)
+}
+
+pub fn set_full_screen(full: bool) {
+    let Some(window) = window() else {
+        return;
+    };
+
+    let is_full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+
+    if is_full != full {
+        window.toggleFullScreen(None);
+    }
+}
+
+pub fn restore() {
+    let Some(window) = window() else {
+        return;
+    };
+
+    if window.isMiniaturized() {
+        window.deminiaturize(None);
+    }
+
+    if window.isZoomed() {
+        window.zoom(None);
+    }
+
+    if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        window.toggleFullScreen(None);
+    }
+}
+
+pub fn close() {
+    if let Some(window) = window() {
+        window.close();
+    }
+}
+
+pub fn focus() {
+    let Some(window) = window() else {
+        return;
+    };
+
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let app = NSApplication::sharedApplication(mtm);
+
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+
+    window.makeKeyAndOrderFront(None);
+}
+
+pub fn set_zoom(zoom: c_int) {
+    ZOOM.with(|slot| slot.set(zoom));
+
+    if let Some(webview) = webview() {
+        // SAFETY: setting the zoom of a live web view.
+        unsafe { webview.setPageZoom(zoom as f64 / 100.0) };
+    }
+}
+
+pub fn get_zoom() -> c_int {
+    ZOOM.with(|slot| slot.get())
+}
+
+pub fn screen_dpi() -> u32 {
+    window().map(|window| (window.backingScaleFactor() * 96.0) as u32).unwrap_or(96)
+}
+
+pub fn set_icon_file(_path: &str) {
+    // macOS windows have no icon of their own; the application icon is used.
+}
+
+pub fn set_transparent(transparent: bool) {
+    if let Some(window) = window() {
+        let color = if transparent {
+            objc2_app_kit::NSColor::clearColor()
+        } else {
+            objc2_app_kit::NSColor::windowBackgroundColor()
+        };
+
+        window.setOpaque(!transparent);
+        window.setBackgroundColor(Some(&color));
+    }
+
+    if let Some(webview) = webview() {
+        // SAFETY: `drawsBackground` is what WKWebView has instead of a public property.
+        let key = NSString::from_str("drawsBackground");
+        let value: Retained<NSObject> = unsafe { msg_send![objc2::class!(NSNumber), numberWithBool: !transparent] };
+        let _: () = unsafe { msg_send![&*webview, setValue: &*value, forKey: &*key] };
+    }
+}
+
+pub fn set_context_menu(_enabled: bool) {
+    // WKWebView has no per-view switch for its context menu.
+}
+
+pub fn set_dev_tools(_enabled: bool) {
+    // The inspector is a build-time matter on macOS.
+}
+
+pub fn start_dragging() {
+    let Some(window) = window() else {
+        return;
+    };
+
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+
+    if let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() {
+        window.performWindowDragWithEvent(&event);
+    }
+}
+
+pub fn center() {
+    if let Some(window) = window() {
+        window.center();
+    }
+}
+
+pub fn monitors(callback: MonitorsCallback) {
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let screen_height = screen_height(mtm);
+
+    let screens = NSScreen::screens(mtm);
+
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        let visible = screen.visibleFrame();
+
+        let monitor = Monitor {
+            monitor: [
+                frame.origin.x as c_int,
+                (screen_height - frame.origin.y - frame.size.height) as c_int,
+                frame.size.width as c_int,
+                frame.size.height as c_int,
+            ],
+            work: [
+                visible.origin.x as c_int,
+                (screen_height - visible.origin.y - visible.size.height) as c_int,
+                visible.size.width as c_int,
+                visible.size.height as c_int,
+            ],
+            scale: screen.backingScaleFactor(),
+        };
+
+        if callback(&monitor) == 0 {
+            break;
+        }
+    }
+}
+
+pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {
+    // WKWebView needs each scheme to be handled by a URL scheme handler object.
+}
+
+fn file_types(filters: &[*const c_char]) -> Option<Retained<NSArray<NSString>>> {
+    let mut types = Vec::new();
+
+    for spec in filters.iter().filter_map(|spec| text(*spec)) {
+        let (_, patterns) = spec.split_once('|').unwrap_or(("", spec.as_str()));
+
+        for pattern in patterns.split(';').filter(|pattern| !pattern.is_empty()) {
+            types.push(NSString::from_str(pattern.trim_start_matches("*.")));
+        }
+    }
+
+    (!types.is_empty()).then(|| NSArray::from_retained_slice(&types))
+}
+
+pub fn show_open_file(title: &str, default_path: &str, multi_select: bool, filters: &[*const c_char]) -> Vec<String> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(title)));
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(multi_select);
+
+    if !default_path.is_empty() {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(default_path));
+        panel.setDirectoryURL(Some(&url));
+    }
+
+    if let Some(types) = file_types(filters) {
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&types));
+    }
+
+    if panel.runModal() != NSModalResponseOK {
+        return Vec::new();
+    }
+
+    let mut paths = Vec::new();
+
+    let urls = panel.URLs();
+
+    {
+        for url in urls.iter() {
+            if let Some(path) = url.path() {
+                paths.push(path.to_string());
+            }
+        }
+    }
+
+    paths
+}
+
+pub fn show_open_folder(title: &str, default_path: &str, multi_select: bool) -> Vec<String> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(title)));
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(multi_select);
+
+    if !default_path.is_empty() {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(default_path));
+        panel.setDirectoryURL(Some(&url));
+    }
+
+    if panel.runModal() != NSModalResponseOK {
+        return Vec::new();
+    }
+
+    let mut paths = Vec::new();
+
+    let urls = panel.URLs();
+
+    {
+        for url in urls.iter() {
+            if let Some(path) = url.path() {
+                paths.push(path.to_string());
+            }
+        }
+    }
+
+    paths
+}
+
+pub fn show_save_file(title: &str, default_path: &str, filters: &[*const c_char]) -> Option<String> {
+    let mtm = MainThreadMarker::new()?;
+
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(title)));
+
+    if !default_path.is_empty() {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(default_path));
+        panel.setDirectoryURL(Some(&url));
+    }
+
+    if let Some(types) = file_types(filters) {
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&types));
+    }
+
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+
+    panel.URL().and_then(|url| url.path()).map(|path| path.to_string())
+}
+
+/// The answer values are the ones in Photino's header: Cancel is -1, Ok counts up from zero.
+pub fn show_message(title: &str, text: &str, buttons: c_int, icon: c_int) -> c_int {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return -1;
+    };
+
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+
+    let (labels, ok_index): (&[&str], c_int) = match buttons {
+        1 => (&["OK", "Cancel"], 0),
+        2 => (&["Yes", "No"], 1),
+        3 => (&["Yes", "No", "Cancel"], 1),
+        4 => (&["Retry", "Cancel"], 4),
+        5 => (&["Abort", "Retry", "Ignore"], 3),
+        _ => (&["OK"], 0),
+    };
+
+    for label in labels {
+        alert.addButtonWithTitle(&NSString::from_str(label));
+    }
+
+    alert.setAlertStyle(match icon {
+        1 => NSAlertStyle::Warning,
+        2 => NSAlertStyle::Critical,
+        3 => NSAlertStyle::Informational,
+        _ => NSAlertStyle::Informational,
+    });
+
+    let answer: NSModalResponse = alert.runModal();
+
+    if answer == NSAlertFirstButtonReturn {
+        ok_index
+    } else if answer == NSAlertSecondButtonReturn {
+        match buttons {
+            2 | 3 => 2,
+            4 => 4,
+            5 => 5,
+            _ => -1,
+        }
+    } else {
+        -1
+    }
+}
+
+pub fn show_notification(_title: &str, _body: &str) {
+    // User notifications need a signed application bundle; the applications using this backend do
+    // not ask for one.
+}
+
+// Silence unused-import warnings for helpers only some platforms use.
+#[allow(dead_code)]
+fn unused(_: &NSView) {}

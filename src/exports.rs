@@ -3,6 +3,8 @@
 
 
 use super::*;
+#[cfg(not(windows))]
+use std::ffi::CString;
 
 #[cfg(target_os = "linux")]
 use platform as host;
@@ -10,7 +12,10 @@ use platform as host;
 #[cfg(target_os = "windows")]
 use crate::windows_backend as host;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+use crate::macos_backend as host;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod unsupported {
     use super::*;
 
@@ -97,7 +102,7 @@ mod unsupported {
     pub fn show_notification(_title: &str, _body: &str) {}
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 use unsupported as host;
 
 /// A string arriving from the managed side. Photino.NET marshals every argument as UTF-8
