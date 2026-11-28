@@ -8,10 +8,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
 };
-use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,6 +40,8 @@ struct Callbacks {
 }
 
 static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
+static INVOKE_DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+const WM_INVOKE: u32 = WM_USER + 2;
 
 fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
     CURRENT.with(|slot| slot.borrow().as_ref().map(work))
@@ -117,6 +121,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             });
             LRESULT(0)
         }
+        WM_INVOKE => {
+            // SAFETY: the pointer was posted by invoke() with the caller still waiting.
+            unsafe {
+                let action: Action = std::mem::transmute(wparam.0);
+                action();
+            }
+
+            if let Ok(mut slot) = INVOKE_DONE.lock() {
+                if let Some(done) = slot.take() {
+                    let _ = done.send(());
+                }
+            }
+
+            LRESULT(0)
+        }
         WM_SETFOCUS => {
             call(|callbacks| callbacks.focus_in.map(|callback| callback as usize));
             LRESULT(0)
@@ -182,10 +201,12 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
                 let _ = webview.AddScriptToExecuteOnDocumentCreated(&bridge, None);
 
                 let mut token = Default::default();
-                let message_handler = ICoreWebView2WebMessageReceivedEventHandler::create(Box::new(|_, args| {
-                    if let Ok(args) = args.as_ref().ok_or(windows::core::Error::default()) {
-                        if let Ok(message) = args.TryGetWebMessageAsString() {
-                            on_web_message(&message.to_string());
+                let message_handler = webview2_com::WebMessageReceivedEventHandler::create(Box::new(|_sender, args| {
+                    if let Some(args) = args {
+                        let mut raw = PWSTR::null();
+                        if args.TryGetWebMessageAsString(&mut raw).is_ok() {
+                            let text = raw.to_string().unwrap_or_default();
+                            on_web_message(&text);
                         }
                     }
                     Ok(())
@@ -262,7 +283,7 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
-            &HSTRING::from(title),
+            &HSTRING::from(title.as_str()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             params.left,
             params.top,
@@ -362,16 +383,35 @@ pub fn execute_script(script: &str) -> bool {
 }
 
 pub fn invoke(action: Action) {
-    // The managed side calls this from its own thread; the window handles it on the UI thread.
-    call(|_| None);
-    let _ = action;
+    // On the window's own thread the work is simply done; from another thread it is posted and
+    // waited for, which is also what keeps the caller's delegate alive while it runs.
+    with(|window| {
+        // SAFETY: both calls read state of the current thread and the live window.
+        unsafe {
+            let owner = GetWindowThreadProcessId(window.hwnd, None);
+
+            if owner == GetCurrentThreadId() {
+                action();
+                return;
+            }
+
+            let (sender, receiver) = std::sync::mpsc::channel();
+
+            if let Ok(mut slot) = INVOKE_DONE.lock() {
+                *slot = Some(sender);
+            }
+
+            let _ = PostMessageW(Some(window.hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(0));
+            let _ = receiver.recv();
+        }
+    });
 }
 
 pub fn quit() {
     with(|window| {
         // SAFETY: posting to this thread's queue.
         unsafe {
-            PostMessageW(window.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            PostMessageW(Some(window.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     });
 }
@@ -519,7 +559,7 @@ pub fn close() {
 pub fn focus() {
     with(|window| unsafe {
         let _ = SetForegroundWindow(window.hwnd);
-        let _ = SetFocus(window.hwnd);
+        let _ = SetFocus(Some(window.hwnd));
     });
 }
 
@@ -571,7 +611,7 @@ pub fn set_icon_file(path: &str) {
         );
 
         if let Ok(icon) = icon {
-            let _ = SendMessageW(window.hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon.0 as isize));
+            let _ = SendMessageW(window.hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
         }
     });
 }
@@ -581,7 +621,7 @@ pub fn set_transparent(_transparent: bool) {}
 pub fn start_dragging() {
     with(|window| unsafe {
         let _ = ReleaseCapture();
-        SendMessageW(window.hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+        SendMessageW(window.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
     });
 }
 
