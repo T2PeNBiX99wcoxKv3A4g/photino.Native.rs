@@ -72,7 +72,8 @@ pub fn register(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
         }
     });
 
-    let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler);
+    let monitor =
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler);
 
     MONITOR.with(|slot| *slot.borrow_mut() = monitor);
 
@@ -88,7 +89,10 @@ fn parse(combination: &str) -> Option<(u16, NSEventModifierFlags)> {
     let mut flags = NSEventModifierFlags::empty();
     let mut key = None;
 
-    for token in combination.split('+').map(|token| token.trim().to_lowercase()) {
+    for token in combination
+        .split('+')
+        .map(|token| token.trim().to_lowercase())
+    {
         match token.as_str() {
             "" => continue,
             "ctrl" | "control" => flags |= NSEventModifierFlags::Control,
@@ -156,7 +160,10 @@ fn keycode(name: &str) -> Option<u16> {
         return Some(code);
     }
 
-    if let Some(number) = name.strip_prefix('f').and_then(|rest| rest.parse::<u16>().ok()) {
+    if let Some(number) = name
+        .strip_prefix('f')
+        .and_then(|rest| rest.parse::<u16>().ok())
+    {
         let code = match number {
             1 => 122,
             2 => 120,

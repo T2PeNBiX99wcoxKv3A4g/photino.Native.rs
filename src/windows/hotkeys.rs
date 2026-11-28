@@ -11,8 +11,8 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
     VK_ADD, VK_BACK, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
-    VK_SUBTRACT, VK_TAB, VK_UP,
+    VK_INSERT, VK_LEFT, VK_MULTIPLY, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -172,7 +172,9 @@ fn unregister_now(id: i32) {
     };
 
     // SAFETY: the same id it was registered with, on the thread that registered it.
-    unsafe { let _ = UnregisterHotKey(Some(hwnd), id); }
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), id);
+    }
 
     if let Ok(mut slot) = HOTKEYS.lock() {
         if let Some(map) = slot.as_mut() {
@@ -186,7 +188,10 @@ fn parse(combination: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let mut modifiers = HOT_KEY_MODIFIERS(0);
     let mut key = None;
 
-    for token in combination.split('+').map(|token| token.trim().to_lowercase()) {
+    for token in combination
+        .split('+')
+        .map(|token| token.trim().to_lowercase())
+    {
         match token.as_str() {
             "" => continue,
             "ctrl" | "control" => modifiers |= MOD_CONTROL,
@@ -217,7 +222,10 @@ fn virtual_key(name: &str) -> Option<u32> {
         }
     }
 
-    if let Some(number) = name.strip_prefix('f').and_then(|rest| rest.parse::<u32>().ok()) {
+    if let Some(number) = name
+        .strip_prefix('f')
+        .and_then(|rest| rest.parse::<u32>().ok())
+    {
         if (1..=24).contains(&number) {
             return Some(VK_F1.0 as u32 + number - 1);
         }

@@ -406,7 +406,8 @@ fn stream_file(task: &ProtocolObject<dyn WKURLSchemeTask>, path: &str) {
 
     // SAFETY: the handle reads a file the app named and is closed when it is dropped.
     unsafe {
-        let Some(handle) = NSFileHandle::fileHandleForReadingAtPath(&NSString::from_str(path)) else {
+        let Some(handle) = NSFileHandle::fileHandleForReadingAtPath(&NSString::from_str(path))
+        else {
             return;
         };
 

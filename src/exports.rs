@@ -628,7 +628,10 @@ pub extern "C" fn Photino_CreateShortcut(
 
 /// The executable a shell link starts, or null when it cannot be read.
 #[no_mangle]
-pub extern "C" fn Photino_GetShortcutTarget(_instance: *mut c_void, link: *const c_char) -> *mut c_char {
+pub extern "C" fn Photino_GetShortcutTarget(
+    _instance: *mut c_void,
+    link: *const c_char,
+) -> *mut c_char {
     match host::shortcut_target(&string(link)) {
         Some(target) => to_c(target),
         None => ptr::null_mut(),
@@ -637,7 +640,10 @@ pub extern "C" fn Photino_GetShortcutTarget(_instance: *mut c_void, link: *const
 
 /// The AppUserModelID a shell link carries, or null when it carries none.
 #[no_mangle]
-pub extern "C" fn Photino_GetShortcutAppId(_instance: *mut c_void, link: *const c_char) -> *mut c_char {
+pub extern "C" fn Photino_GetShortcutAppId(
+    _instance: *mut c_void,
+    link: *const c_char,
+) -> *mut c_char {
     match host::shortcut_app_id(&string(link)) {
         Some(app_id) => to_c(app_id),
         None => ptr::null_mut(),

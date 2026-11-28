@@ -596,7 +596,9 @@ fn finish(
     // used is the one this frees with.
     let Some(answer) = (unsafe { take_answer(answer, auto_string, free_managed) }) else {
         if let Some(deferral) = deferral {
-            unsafe { let _ = deferral.Complete(); }
+            unsafe {
+                let _ = deferral.Complete();
+            }
         }
 
         return;
@@ -605,7 +607,10 @@ fn finish(
     let mut headers = String::new();
 
     if !answer.content_type.is_empty()
-        && !answer.headers.to_ascii_lowercase().contains("content-type:")
+        && !answer
+            .headers
+            .to_ascii_lowercase()
+            .contains("content-type:")
     {
         headers.push_str(&format!("Content-Type: {}\r\n", answer.content_type));
     }
@@ -638,13 +643,14 @@ fn finish(
         trace(&format!("resource: could not open {:?}", answer.file));
     }
 
-    if !headers.to_ascii_lowercase().contains("content-length:")
-        && answer.file.is_none()
-    {
+    if !headers.to_ascii_lowercase().contains("content-length:") && answer.file.is_none() {
         headers.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
     }
 
-    trace(&format!("reply status {} headers {:?}", answer.status, headers));
+    trace(&format!(
+        "reply status {} headers {:?}",
+        answer.status, headers
+    ));
 
     // SAFETY: the body outlives the stream, which copies nothing until it is read.
     let stream = file_stream.or_else(|| unsafe { SHCreateMemStream(Some(&answer.body)) });
@@ -666,7 +672,9 @@ fn finish(
 
     if let Some(deferral) = deferral {
         // SAFETY: this is the deferral the request was held with.
-        unsafe { let _ = deferral.Complete(); }
+        unsafe {
+            let _ = deferral.Complete();
+        }
     }
 }
 
@@ -869,14 +877,15 @@ fn serve_resource(
             match args.GetDeferral() {
                 Ok(deferral) => {
                     if let Ok(mut slot) = DEFERRED.lock() {
-                        slot.get_or_insert_with(std::collections::HashMap::new).insert(
-                            id,
-                            Deferred {
-                                environment: environment.clone(),
-                                args: args.clone(),
-                                deferral,
-                            },
-                        );
+                        slot.get_or_insert_with(std::collections::HashMap::new)
+                            .insert(
+                                id,
+                                Deferred {
+                                    environment: environment.clone(),
+                                    args: args.clone(),
+                                    deferral,
+                                },
+                            );
                     }
                 }
                 Err(error) => trace(&format!("resource: no deferral ({error:?})")),

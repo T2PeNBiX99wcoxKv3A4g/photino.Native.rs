@@ -4,7 +4,7 @@
 use std::ffi::c_char;
 use std::sync::Mutex;
 
-use windows::core::{PCWSTR, HSTRING};
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -13,8 +13,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, LoadImageW, PostMessageW,
     SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP,
-    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CONTEXTMENU,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 
 use super::{hwnd, trace};
@@ -79,7 +79,8 @@ pub(super) fn build_pending() {
         return;
     };
 
-    let Some((tooltip, icon_file, menu, callback)) = PENDING.lock().ok().and_then(|mut slot| slot.take())
+    let Some((tooltip, icon_file, menu, callback)) =
+        PENDING.lock().ok().and_then(|mut slot| slot.take())
     else {
         return;
     };
@@ -156,7 +157,9 @@ pub fn remove() {
         };
 
         // SAFETY: the same id the icon was added with.
-        unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
     }
 
     if let Ok(mut tray) = TRAY.lock() {

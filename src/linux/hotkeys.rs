@@ -337,7 +337,10 @@ mod x11 {
             }
         }
 
-        if let Some(number) = name.strip_prefix('f').and_then(|rest| rest.parse::<u32>().ok()) {
+        if let Some(number) = name
+            .strip_prefix('f')
+            .and_then(|rest| rest.parse::<u32>().ok())
+        {
             if (1..=24).contains(&number) {
                 return Some(format!("F{number}"));
             }
@@ -437,7 +440,8 @@ mod portal {
             return Some(connection.clone());
         }
 
-        let connection = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).ok()?;
+        let connection =
+            gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).ok()?;
 
         *slot = Some(connection.clone());
 
@@ -510,12 +514,8 @@ mod portal {
 
         let list = glib::Variant::array_from_iter_with_type(shortcut_type, shortcuts.iter());
 
-        let parameters = glib::Variant::tuple_from_iter([
-            session,
-            list,
-            glib::Variant::from(""),
-            options.end(),
-        ]);
+        let parameters =
+            glib::Variant::tuple_from_iter([session, list, glib::Variant::from(""), options.end()]);
 
         let Some(request) = call(connection, "BindShortcuts", Some(&parameters)) else {
             return false;

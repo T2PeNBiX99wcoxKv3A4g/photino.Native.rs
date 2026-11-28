@@ -382,7 +382,6 @@ mod platform {
             *slot = Some(std::thread::current().id());
         }
 
-
         // The window setting applies until the managed side configures notifications.
         NOTIFICATION_ENABLED.with(|slot| slot.set(params.notifications_enabled != 0));
 
@@ -943,7 +942,8 @@ mod platform {
     static TRAY_REQUEST: std::sync::Mutex<Option<TrayRequest>> = std::sync::Mutex::new(None);
 
     /// The thread GTK was initialised on, which is the only one allowed to build widgets.
-    static GTK_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+    static GTK_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+        std::sync::Mutex::new(None);
 
     fn gtk_thread_known() -> bool {
         GTK_THREAD.lock().ok().and_then(|slot| *slot).is_some()
@@ -1112,11 +1112,11 @@ mod platform {
     }
 
     pub fn clear_browser_autofill() {
-    // WebKitGTK keeps its form data in the web context; there is no per-view switch, and the managed
-    // side only asks on Windows.
-}
+        // WebKitGTK keeps its form data in the web context; there is no per-view switch, and the managed
+        // side only asks on Windows.
+    }
 
-pub fn start_dragging() {
+    pub fn start_dragging() {
         with(|window| {
             let (x, y, time) = pointer();
             window.window.begin_move_drag(1, x, y, time);
@@ -1673,7 +1673,9 @@ pub fn start_dragging() {
         }
 
         // SAFETY: the managed side NUL-terminates the string.
-        unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// Frees what managed code allocated: `AllocCoTaskMem` is `malloc` here.

@@ -1,8 +1,8 @@
 // Windows shell links: the .lnk the Start Menu and the Startup folder hold, created through the
 // same shell objects Explorer uses, so the link resolves the way Windows expects.
 
-use windows::core::{GUID, HSTRING, Interface};
 use windows::core::BSTR;
+use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
@@ -45,11 +45,9 @@ pub fn create(
 
     // SAFETY: every object is created and released inside this call, on the caller's apartment.
     unsafe {
-        let Ok(shell) = CoCreateInstance::<_, IShellLinkW>(
-            &CLSID_SHELL_LINK,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) else {
+        let Ok(shell) =
+            CoCreateInstance::<_, IShellLinkW>(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER)
+        else {
             trace("shortcut: could not create the shell link object");
             return false;
         };
@@ -122,12 +120,9 @@ pub fn app_id(link: &str) -> Option<String> {
 fn load(link: &str) -> Option<IShellLinkW> {
     // SAFETY: the object is released when the returned interface is dropped.
     unsafe {
-        let shell = CoCreateInstance::<_, IShellLinkW>(
-            &CLSID_SHELL_LINK,
-            None,
-            CLSCTX_INPROC_SERVER,
-        )
-        .ok()?;
+        let shell =
+            CoCreateInstance::<_, IShellLinkW>(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER)
+                .ok()?;
 
         let persist = shell.cast::<IPersistFile>().ok()?;
 
@@ -139,7 +134,10 @@ fn load(link: &str) -> Option<IShellLinkW> {
 
 /// The text a UTF-16 buffer holds, up to its terminator.
 fn wide_to_string(buffer: &[u16]) -> String {
-    let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+    let length = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
 
     String::from_utf16_lossy(&buffer[..length])
 }
