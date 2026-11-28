@@ -15,7 +15,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
-glib = "0.18"
+glib = "0.22"
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
 javascriptcore-rs = "1.1"
 notify-rust = "4"
