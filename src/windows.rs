@@ -42,6 +42,7 @@ struct Callbacks {
 static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
 static INVOKE_DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
 const WM_INVOKE: u32 = WM_USER + 2;
+const WM_SEND_MESSAGE: u32 = WM_USER + 3;
 
 fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
     CURRENT.with(|slot| slot.borrow().as_ref().map(work))
@@ -76,6 +77,7 @@ fn closing_allowed() -> bool {
 }
 
 fn on_web_message(message: &str) {
+    trace(&format!("web message: {}", &message[..message.len().min(80)]));
     if let Ok(guard) = CALLBACKS.lock() {
         if let Some(callbacks) = guard.as_ref() {
             if let Some(callback) = callbacks.web_message {
@@ -136,6 +138,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
 
             LRESULT(0)
         }
+        WM_SEND_MESSAGE => {
+            // SAFETY: the boxed string was handed over by send_web_message.
+            let text = unsafe { Box::from_raw(lparam.0 as *mut String) };
+
+            with(|window| {
+                if let Some(webview) = &window.webview {
+                    // SAFETY: the web view is alive while the window is.
+                    unsafe {
+                        let _ = webview.PostWebMessageAsString(&HSTRING::from(text.as_str()));
+                    }
+                }
+            });
+
+            LRESULT(0)
+        }
         WM_SETFOCUS => {
             call(|callbacks| callbacks.focus_in.map(|callback| callback as usize));
             LRESULT(0)
@@ -148,6 +165,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     }
 }
 
+/// Writes one line to the log next to the temporary files; the window has no console.
+fn trace(message: &str) {
+    use std::io::Write;
+
+    let path = std::env::temp_dir().join("photino-rs.log");
+
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{}", message);
+    }
+}
+
 /// Puts the page's shim in place and answers the managed side over WebView2's channel.
 fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
     let title = text(params.title).unwrap_or_default();
@@ -155,18 +183,32 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
     let start_string = text(params.start_string);
     let zoom = params.zoom;
     let dev_tools = params.dev_tools_enabled != 0;
+    let user_data = text(params.temporary_files_path).unwrap_or_default();
+    let navigate_to = start_url.clone();
+
+    trace(&format!("attach: hwnd={:?} user_data={:?} url={:?}", hwnd, user_data, navigate_to));
 
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
+        if let Err(error) = &result {
+            trace(&format!("environment failed: {:?}", error));
+        }
+
         result?;
 
         let Some(environment) = environment else {
+            trace("environment missing");
             return Ok(());
         };
 
         let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+            if let Err(error) = &result {
+                trace(&format!("controller failed: {:?}", error));
+            }
+
             result?;
 
             let Some(controller) = controller else {
+                trace("controller missing");
                 return Ok(());
             };
 
@@ -174,8 +216,9 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
             unsafe {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                let _ = controller.SetBounds(client);
-                let _ = controller.SetIsVisible(true);
+                let bounds = controller.SetBounds(client);
+                let visible = controller.SetIsVisible(true);
+                trace(&format!("bounds {:?} -> {:?}, visible -> {:?}", client, bounds, visible));
 
                 let webview = controller.CoreWebView2()?;
 
@@ -219,6 +262,8 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
                     let _ = webview.NavigateToString(&HSTRING::from(html));
                 }
 
+                trace("controller ready, navigated");
+
                 with_mut(|window| {
                     window.webview = Some(webview);
                     window.controller = Some(controller);
@@ -239,7 +284,12 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
 
     // SAFETY: creating the environment is the entry point for everything above.
     unsafe {
-        let _ = CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), PCWSTR::null(), None, &handler);
+        let folder = HSTRING::from(user_data.as_str());
+        let result = CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, None, &handler);
+
+        if let Err(error) = result {
+            trace(&format!("CreateCoreWebView2EnvironmentWithOptions failed: {:?}", error));
+        }
     }
 }
 
@@ -359,11 +409,19 @@ pub fn navigate_to_string(content: &str) {
 
 pub fn send_web_message(message: &str) {
     with(|window| {
-        if let Some(webview) = &window.webview {
-            // SAFETY: same as above.
-            unsafe {
-                let _ = webview.PostWebMessageAsString(&HSTRING::from(message));
+        // SAFETY: the WebView2 call is made on the thread that owns the window.
+        unsafe {
+            if GetWindowThreadProcessId(window.hwnd, None) == GetCurrentThreadId() {
+                if let Some(webview) = &window.webview {
+                    let sent = webview.PostWebMessageAsString(&HSTRING::from(message));
+                    trace(&format!("send direct {:?}: {}", sent, &message[..message.len().min(60)]));
+                }
+                return;
             }
+
+            trace(&format!("send posted: {}", &message[..message.len().min(60)]));
+            let boxed = Box::into_raw(Box::new(message.to_string()));
+            let _ = PostMessageW(Some(window.hwnd), WM_SEND_MESSAGE, WPARAM(0), LPARAM(boxed as isize));
         }
     });
 }
@@ -391,6 +449,7 @@ pub fn invoke(action: Action) {
             let owner = GetWindowThreadProcessId(window.hwnd, None);
 
             if owner == GetCurrentThreadId() {
+                trace("invoke direct");
                 action();
                 return;
             }
@@ -401,6 +460,7 @@ pub fn invoke(action: Action) {
                 *slot = Some(sender);
             }
 
+            trace("invoke posted");
             let _ = PostMessageW(Some(window.hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(0));
             let _ = receiver.recv();
         }
