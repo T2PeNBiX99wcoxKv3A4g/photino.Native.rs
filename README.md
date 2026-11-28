@@ -25,8 +25,8 @@ wired, but has only been built by CI, never run.
 | Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
 | Clearing the browser's autofill data | n/a | done | n/a |
 | Shell links (`CreateShortcut`, `ReadTarget`, `ReadAppUserModelId`) | n/a | done | n/a |
-| Tray icon and its menu | done | done | n/a |
-| Global hot keys | n/a | done | n/a |
+| Tray icon and its menu | done | done | done |
+| Global hot keys | X11 and portal | done | monitor |
 
 macOS has no window icons, and the zoom value is remembered rather than read back from the web
 view. AppKit has no "begin resize" call, so `StartResizing` on macOS follows the mouse itself while
@@ -45,9 +45,10 @@ no `.lnk` and return zero/null.
 The tray icon is `Shell_NotifyIcon` on the window's message queue on Windows, and GTK's status icon
 on Linux. Both accept a request before the window exists — an app sets its tray up at startup — and
 build it as the window is created. Windows hot keys are `RegisterHotKey` on the same queue, also
-queued until the window exists; Linux has no desktop-wide grab this backend can make (Wayland does
-not offer one, and X11 needs the Xlib the toolkit hides), so `Photino_RegisterHotkey` answers zero
-there.
+queued until the window exists. Linux uses a passive grab on a dedicated X connection under X11,
+and the desktop portal's GlobalShortcuts under Wayland (the compositor owns the shortcut there, so
+it may choose a different trigger). macOS watches for the key with an AppKit event monitor, which
+needs Accessibility permission.
 
 The callbacks the managed side can replace after the window exists (`Photino_Set…Callback`) write
 to the same slot the constructor fills, so a later registration takes effect on the next event

@@ -25,6 +25,12 @@ use objc2_web_kit::{
 
 use crate::*;
 
+#[path = "macos/hotkeys.rs"]
+mod hotkeys;
+
+#[path = "macos/tray.rs"]
+mod tray;
+
 #[derive(Clone, Copy)]
 struct Callbacks {
     closing: Option<ClosingCallback>,
@@ -1132,25 +1138,25 @@ fn update(change: impl FnOnce(&mut Callbacks)) {
 }
 
 pub fn set_tray_icon(
-    _tooltip: &str,
-    _icon_file: &str,
-    _menu: &str,
-    _callback: Option<TrayCallback>,
+    tooltip: &str,
+    icon_file: &str,
+    menu: &str,
+    callback: Option<TrayCallback>,
 ) -> bool {
-    // The menu bar belongs to the application bundle; a status item needs more AppKit wiring than
-    // this backend has.
-    false
+    tray::set(tooltip, icon_file, menu, callback)
 }
 
-pub fn remove_tray_icon() {}
-
-pub fn register_hotkey(_id: c_int, _combination: &str, _callback: HotkeyCallback) -> bool {
-    // A global hot key needs either Carbon or a session event tap, neither of which this backend
-    // sets up yet.
-    false
+pub fn remove_tray_icon() {
+    tray::remove();
 }
 
-pub fn unregister_hotkey(_id: c_int) {}
+pub fn register_hotkey(id: c_int, combination: &str, callback: HotkeyCallback) -> bool {
+    hotkeys::register(id, combination, callback)
+}
+
+pub fn unregister_hotkey(id: c_int) {
+    hotkeys::unregister(id);
+}
 
 pub fn clear_browser_autofill() {
     // WKWebView has no API that drops the saved form values; the managed side only asks on Windows.

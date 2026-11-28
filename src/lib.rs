@@ -196,6 +196,10 @@ mod windows_backend;
 mod macos_backend;
 
 #[cfg(target_os = "linux")]
+#[path = "linux/hotkeys.rs"]
+mod hotkeys;
+
+#[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     use gtk::prelude::*;
@@ -948,13 +952,13 @@ mod platform {
         true
     }
 
-    /// Global hot keys are a desktop-wide grab, which Wayland does not offer and X11 only through
-    /// the Xlib the toolkit hides. The managed side reports the combination as unavailable.
-    pub fn register_hotkey(_id: c_int, _combination: &str, _callback: HotkeyCallback) -> bool {
-        false
+    pub fn register_hotkey(id: c_int, combination: &str, callback: HotkeyCallback) -> bool {
+        hotkeys::register(id, combination, callback)
     }
 
-    pub fn unregister_hotkey(_id: c_int) {}
+    pub fn unregister_hotkey(id: c_int) {
+        hotkeys::unregister(id);
+    }
 
     fn notify(callback: TrayCallback, id: &str) {
         if let Ok(text) = CString::new(id) {
