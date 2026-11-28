@@ -31,6 +31,9 @@ objc2-foundation = { version = "0.3", features = [
     "NSArray",
     "NSNotification",
     "NSData",
+    "NSDictionary",
+    "NSURLResponse",
+    "NSObject",
 ] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
@@ -55,6 +58,9 @@ objc2-web-kit = { version = "0.3", features = [
     "WKNavigation",
     "WKFrameInfo",
     "WKPreferences",
+    "WKURLSchemeHandler",
+    "WKURLSchemeTask",
+    "objc2-app-kit",
 ] }
 
 [target.'cfg(windows)'.dependencies]

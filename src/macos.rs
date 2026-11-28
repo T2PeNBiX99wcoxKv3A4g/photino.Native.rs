@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
     NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType,
@@ -15,12 +15,13 @@ use objc2_app_kit::{
     NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSURL, NSURLRequest,
+    ns_string, NSArray, NSData, NSDictionary, NSHTTPURLResponse, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger, NSURL, NSURLRequest, NSCopying,
 };
 use objc2_web_kit::{
-    WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+    WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration,
 };
 
 use crate::*;
@@ -142,6 +143,191 @@ impl MessageHandler {
         let this = Self::alloc(mtm);
         // SAFETY: NSObject's init takes no arguments and returns the object.
         unsafe { msg_send![this, init] }
+    }
+}
+
+
+/// The handler the constructor carried, for callers that have not switched to the process-wide one.
+static LEGACY_RESOURCE: Mutex<Option<ResourceCallback>> = Mutex::new(None);
+
+thread_local! {
+    static SCHEME_HANDLERS: RefCell<Vec<Retained<SchemeHandler>>> = const { RefCell::new(Vec::new()) };
+}
+
+// Answers the app's own schemes from managed code. WebKit hands over one task per request and the
+// task is completed with a response, the bytes and a finish.
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PhotinoSchemeHandler"]
+    struct SchemeHandler;
+
+    unsafe impl NSObjectProtocol for SchemeHandler {}
+
+    unsafe impl WKURLSchemeHandler for SchemeHandler {
+        #[unsafe(method(webView:startURLSchemeTask:))]
+        unsafe fn start(&self, _web_view: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            answer(task);
+        }
+
+        #[unsafe(method(webView:stopURLSchemeTask:))]
+        unsafe fn stop(&self, _web_view: &WKWebView, _task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            // Every answer is sent in one go, so there is nothing left to stop.
+        }
+    }
+);
+
+impl SchemeHandler {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm);
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+/// Reads a request back to managed code, copies the answer into an NSHTTPURLResponse, and frees
+/// everything managed code allocated for it.
+fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
+    // SAFETY: the task and the request it returns are alive for the length of this call.
+    unsafe {
+        let request = task.request();
+
+        let url = request
+            .URL()
+            .and_then(|url| url.absoluteString())
+            .map(|url| url.to_string())
+            .unwrap_or_default();
+        let method = request.HTTPMethod().map(|method| method.to_string()).unwrap_or_else(|| "GET".to_string());
+
+        let header_text = match request.allHTTPHeaderFields() {
+            Some(fields) => {
+                let (names, values) = fields.to_vecs();
+
+                names
+                    .iter()
+                    .zip(values.iter())
+                    .map(|(name, value)| format!("{}: {}\r\n", name, value))
+                    .collect::<String>()
+            }
+            None => String::new(),
+        };
+
+        let body = request.HTTPBody().map(|data| data.to_vec()).unwrap_or_default();
+
+        let url_c = std::ffi::CString::new(url).unwrap_or_default();
+        let method_c = std::ffi::CString::new(method).unwrap_or_default();
+        let headers_c = std::ffi::CString::new(header_text).unwrap_or_default();
+
+        let answer = match resource_handler() {
+            Some(rich) => rich(
+                url_c.as_ptr(),
+                method_c.as_ptr(),
+                headers_c.as_ptr(),
+                body.as_ptr(),
+                body.len(),
+            ),
+            None => match LEGACY_RESOURCE.lock().ok().and_then(|slot| *slot) {
+                Some(legacy) => legacy(url_c.as_ptr(), headers_c.as_ptr()),
+                None => std::ptr::null_mut(),
+            },
+        };
+
+        if answer.is_null() {
+            return;
+        }
+
+        // SAFETY: the managed side hands over a record it allocated for us to read once.
+        let (status, content_type, extra_headers, body_bytes) = {
+            let record = &*answer;
+
+            let body_bytes: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+            };
+
+            let content_type = if record.content_type.is_null() {
+                "application/octet-stream".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(record.content_type).to_string_lossy().into_owned()
+            };
+
+            let extra_headers = if record.headers.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(record.headers).to_string_lossy().into_owned()
+            };
+
+            let status = if record.status_code > 0 { record.status_code as isize } else { 200 };
+
+            (status, content_type, extra_headers, body_bytes)
+        };
+
+        // The managed side allocated these with CoTaskMem, which is malloc here.
+        {
+            let record = &*answer;
+            libc::free(record.content_type as *mut c_void);
+            libc::free(record.headers as *mut c_void);
+            libc::free(record.body as *mut c_void);
+            libc::free(answer as *mut c_void);
+        }
+
+        let mut names = vec![NSString::from_str("Content-Type"), NSString::from_str("Content-Length")];
+        let mut values = vec![
+            NSString::from_str(&content_type),
+            NSString::from_str(&body_bytes.len().to_string()),
+        ];
+
+        for line in extra_headers.split("\r\n").filter(|line| !line.is_empty()) {
+            if let Some((name, value)) = line.split_once(':') {
+                names.push(NSString::from_str(name.trim()));
+                values.push(NSString::from_str(value.trim()));
+            }
+        }
+
+        let mut keys: Vec<std::ptr::NonNull<ProtocolObject<dyn NSCopying>>> = names
+            .iter()
+            .map(|key| std::ptr::NonNull::from(ProtocolObject::from_ref(&**key)))
+            .collect();
+
+        let mut objects: Vec<std::ptr::NonNull<NSString>> = values
+            .iter()
+            .map(|value| std::ptr::NonNull::from(&**value))
+            .collect();
+
+        let fields = NSDictionary::<NSString, NSString>::dictionaryWithObjects_forKeys_count(
+            objects.as_mut_ptr(),
+            keys.as_mut_ptr(),
+            values.len() as NSUInteger,
+        );
+
+        let Some(url) = request.URL() else {
+            return;
+        };
+
+        let Some(response) = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+            NSHTTPURLResponse::alloc(),
+            &url,
+            status,
+            Some(ns_string!("HTTP/1.1")),
+            Some(&fields),
+        ) else {
+            return;
+        };
+
+        task.didReceiveResponse(&response);
+
+        if !body_bytes.is_empty() {
+            let data = NSData::initWithBytes_length(
+                NSData::alloc(),
+                body_bytes.as_ptr().cast(),
+                body_bytes.len() as NSUInteger,
+            );
+
+            task.didReceiveData(&data);
+        }
+
+        task.didFinish();
     }
 }
 
@@ -310,6 +496,26 @@ pub fn create(params: &PhotinoInitParams) -> bool {
     }
 
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+
+    // Every scheme the constructor asked for is answered by a handler, registered before the web
+    // view exists: WebKit only accepts a scheme handler on the configuration.
+    if let Ok(mut slot) = LEGACY_RESOURCE.lock() {
+        *slot = params.custom_scheme_handler;
+    }
+
+    for name in params.custom_scheme_names.iter().filter(|name| !name.is_null()) {
+        let scheme = text(*name).unwrap_or_default();
+        let scheme_handler = SchemeHandler::new(mtm);
+
+        unsafe {
+            configuration.setURLSchemeHandler_forURLScheme(
+                Some(ProtocolObject::from_ref(&*scheme_handler)),
+                &NSString::from_str(&scheme),
+            );
+        }
+
+        SCHEME_HANDLERS.with(|slot| slot.borrow_mut().push(scheme_handler));
+    }
     let controller = unsafe { WKUserContentController::new(mtm) };
     let handler = MessageHandler::new(mtm);
 
@@ -761,7 +967,8 @@ pub fn monitors(callback: MonitorsCallback) {
 }
 
 pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {
-    // WKWebView needs each scheme to be handled by a URL scheme handler object.
+    // The schemes were registered on the web view's configuration in create(): WebKit does not let
+    // a scheme be added to a view that already exists.
 }
 
 fn file_types(filters: &[*const c_char]) -> Option<Retained<NSArray<NSString>>> {
