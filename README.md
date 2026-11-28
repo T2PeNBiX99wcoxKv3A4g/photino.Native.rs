@@ -12,9 +12,16 @@ Linux and Windows are running: Yet Another File Manager's picker window opens, l
 renders it and talks to the managed side over the same message bridge. macOS compiles and is
 wired, but has only been built by CI, never run.
 
+A process can own several windows on Linux and Windows: each constructor returns an id the
+managed side passes back with every call, and the window procedure and the browser callbacks
+re-establish it while they run, so a call, a callback and a scheme answer always reach the window
+they belong to. Closing the window that pumps the message loop ends the process; closing any other
+window only closes that window. macOS keeps one window per process for now.
+
 | Area | Linux | Windows | macOS |
 |---|---|---|---|
 | Window, title, size, position, resizable, topmost, min/max, full screen | done | done | done |
+| Several windows per process | done | done | one |
 | Native window handle for the managed side | done | done | n/a |
 | WebView, navigation, scripts, web messages | done | done | done |
 | Window icons, zoom, dpi, monitors, dragging, centring | done | done | done, app icon |

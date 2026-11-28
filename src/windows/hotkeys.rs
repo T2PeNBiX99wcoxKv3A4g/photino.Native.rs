@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use super::{hwnd, on_window_thread, trace};
+use super::{any_hwnd, on_window_thread, trace};
 use crate::HotkeyCallback;
 
 /// Carries a registration to the window thread, which is the only thread Windows accepts it from.
@@ -49,7 +49,7 @@ pub(super) fn apply_pending() {
 }
 
 pub fn register(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         // Registering the same id twice before the window exists must leave one entry, not two:
         // apply_pending registers them in order and the last one is what the id should end up with.
         if let Ok(mut slot) = PENDING.lock() {
@@ -91,7 +91,7 @@ pub fn register(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
 }
 
 pub fn unregister(id: i32) {
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         // Nothing is registered yet, but a registration may be waiting for the window; dropping it
         // here is what makes "apply, then stop" before the window exists leave nothing behind.
         if let Ok(mut slot) = PENDING.lock() {
@@ -152,7 +152,7 @@ pub(super) fn handle_unregister(wparam: WPARAM) {
 }
 
 fn register_now(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         return false;
     };
 
@@ -176,7 +176,7 @@ fn register_now(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
 }
 
 fn unregister_now(id: i32) {
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         return;
     };
 

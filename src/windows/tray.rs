@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 
-use super::{hwnd, trace};
+use super::{any_hwnd, trace};
 use crate::TrayCallback;
 
 /// The message the shell sends for the icon: clicks and menu requests.
@@ -57,7 +57,7 @@ pub fn set(tooltip: &str, icon_file: &str, menu: &str, callback: Option<TrayCall
     // An app usually asks for its tray icon while it is still starting, before the window exists;
     // the icon is built as the window is created. The callback is a function pointer the managed
     // side keeps for the process, so holding it is safe.
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         if let Ok(mut slot) = PENDING.lock() {
             *slot = Some((
                 tooltip.to_string(),
@@ -75,7 +75,7 @@ pub fn set(tooltip: &str, icon_file: &str, menu: &str, callback: Option<TrayCall
 
 /// Builds the request that waited for the window.
 pub(super) fn build_pending() {
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         return;
     };
 
@@ -142,7 +142,7 @@ pub fn remove() {
         *slot = None;
     }
 
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         return;
     };
 
@@ -180,7 +180,7 @@ pub(super) fn handle_click(lparam: LPARAM) {
 }
 
 fn show_menu() {
-    let Some(hwnd) = hwnd() else {
+    let Some(hwnd) = any_hwnd() else {
         return;
     };
 

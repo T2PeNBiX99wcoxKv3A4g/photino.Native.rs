@@ -54,6 +54,18 @@ struct Callbacks {
 static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
 static MAIN_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
+/// The id the constructor hands the managed side. This backend keeps one window per process, so
+/// there is one id; the multi-window state the other backends carry does not exist here yet.
+const WINDOW_ID: u64 = 1;
+
+/// Restores the window the thread was about; this backend has a single window, so nothing changes.
+pub struct Scope;
+
+/// Marks the window the managed side named as the one the code inside the scope is about.
+pub fn scope(_instance: *mut c_void) -> Scope {
+    Scope
+}
+
 thread_local! {
     static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
     static WEBVIEW: RefCell<Option<Retained<WKWebView>>> = const { RefCell::new(None) };
@@ -604,9 +616,9 @@ fn style_mask(resizable: bool, title_bar: bool) -> NSWindowStyleMask {
     mask
 }
 
-pub fn create(params: &PhotinoInitParams) -> bool {
+pub fn create(params: &PhotinoInitParams) -> u64 {
     let Some(mtm) = MainThreadMarker::new() else {
-        return false;
+        return 0;
     };
 
     // The window setting applies until the managed side configures notifications.
@@ -846,7 +858,7 @@ pub fn create(params: &PhotinoInitParams) -> bool {
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
 
-    true
+    WINDOW_ID
 }
 
 pub fn destroy() {

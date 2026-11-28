@@ -307,12 +307,31 @@ mod platform {
     use super::*;
     use gtk::prelude::*;
     use javascriptcore::ValueExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use webkit2gtk::{SettingsExt, UserContentManagerExt, WebContextExt, WebViewExt};
+
+    /// The id the next window gets. The managed side keeps it as its native instance, so it is
+    /// never 0.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
     pub struct Window {
         pub window: gtk::Window,
         pub view: webkit2gtk::WebView,
         pub title: String,
+        /// The maximized and minimized state the last change reported.
+        pub state: (bool, bool),
+        /// Whether the web view may open its own context menu.
+        pub context_menu: bool,
+        /// The size limits the window asks its window manager for.
+        pub minimum: (c_int, c_int),
+        pub maximum: (c_int, c_int),
+        /// The last full-screen state, which a window manager updates asynchronously.
+        pub fullscreen: bool,
+        /// Whether WebKit may grant the page's permission requests (camera, microphone, …).
+        pub grant_permissions: bool,
+        /// Whether destroying this window ends the process. The window that pumps the main loop
+        /// owns it; a popup or a floating button does not.
+        pub owns_loop: bool,
     }
 
     /// The callbacks the managed side hands over. They are copied out before each call, so a handler
@@ -331,24 +350,22 @@ mod platform {
     }
 
     thread_local! {
-        static CURRENT: RefCell<Option<Window>> = const { RefCell::new(None) };
-        static CALLBACKS: RefCell<Callbacks> = RefCell::new(Callbacks::default());
+        /// The windows this thread owns, keyed by the id the constructor hands the managed side.
+        static WINDOWS: RefCell<std::collections::HashMap<u64, Window>> =
+            RefCell::new(std::collections::HashMap::new());
 
-        /// The maximized and minimized state the last change reported, per window.
-        static STATE: RefCell<(bool, bool)> = const { RefCell::new((false, false)) };
+        /// The callbacks of every window, by the same id.
+        static CALLBACKS: RefCell<std::collections::HashMap<u64, Callbacks>> =
+            RefCell::new(std::collections::HashMap::new());
 
-        /// Whether the web view may open its own context menu.
-        static CONTEXT_MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// The window the code running on this thread is about: set for the duration of an export,
+        /// a GTK signal handler and a browser callback, and cleared afterwards.
+        static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
 
-        /// The size limits the window asks its window manager for.
-        static MINIMUM: Cell<(c_int, c_int)> = const { Cell::new((0, 0)) };
-        static MAXIMUM: Cell<(c_int, c_int)> = const { Cell::new((0, 0)) };
-
-        /// The last full-screen state, which a window manager updates asynchronously.
-        static FULLSCREEN: Cell<bool> = const { Cell::new(false) };
-
-        /// Whether WebKit may grant the page's permission requests (camera, microphone, …).
-        static GRANT_PERMISSIONS: Cell<bool> = const { Cell::new(true) };
+        /// The schemes this process answers. The web context is shared by every window, so a scheme
+        /// is registered once and every window is served by it.
+        static REGISTERED: RefCell<std::collections::HashSet<String>> =
+            RefCell::new(std::collections::HashSet::new());
 
         /// What notifications are attributed to, and whether they are allowed.
         static NOTIFICATION_APP_ID: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -365,20 +382,61 @@ mod platform {
 
     }
 
+    /// Restores the window the thread was about when the scope was opened.
+    pub struct Scope(Option<u64>);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            ACTIVE.with(|slot| slot.set(self.0));
+        }
+    }
+
+    /// Marks the window the managed side named as the one the code inside the scope is about.
+    pub fn scope(instance: *mut c_void) -> Scope {
+        let id = instance as u64;
+        let previous = ACTIVE.with(|slot| slot.replace((id != 0).then_some(id)));
+        Scope(previous)
+    }
+
+    /// The same, for a callback that knows the window's id rather than the pointer.
+    fn scope_id(id: u64) -> Scope {
+        let previous = ACTIVE.with(|slot| slot.replace(Some(id)));
+        Scope(previous)
+    }
+
+    /// The window this thread is about.
+    fn active() -> Option<u64> {
+        ACTIVE.with(|slot| slot.get())
+    }
+
     fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
-        CURRENT.with(|slot| slot.borrow().as_ref().map(work))
+        let id = active()?;
+        WINDOWS.with(|slot| slot.borrow().get(&id).map(work))
     }
 
     fn with_mut<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
-        CURRENT.with(|slot| slot.borrow_mut().as_mut().map(work))
+        let id = active()?;
+        WINDOWS.with(|slot| slot.borrow_mut().get_mut(&id).map(work))
     }
 
     fn callbacks() -> Callbacks {
-        CALLBACKS.with(|slot| *slot.borrow())
+        let Some(id) = active() else {
+            return Callbacks::default();
+        };
+
+        CALLBACKS.with(|slot| slot.borrow().get(&id).copied().unwrap_or_default())
     }
 
     fn update(change: impl FnOnce(&mut Callbacks)) {
-        CALLBACKS.with(|slot| change(&mut slot.borrow_mut()));
+        let Some(id) = active() else {
+            return;
+        };
+
+        CALLBACKS.with(|slot| {
+            if let Some(callbacks) = slot.borrow_mut().get_mut(&id) {
+                change(callbacks);
+            }
+        });
     }
 
     /// Applies the JSON the managed side passes as browser-control init parameters to WebKit
@@ -431,9 +489,9 @@ mod platform {
 
     /// Gives the window manager the smallest and largest size the window may take. GDK replaces the
     /// whole hint set on every call, so both limits are always written together.
-    fn apply_size_limits(window: &gtk::Window) {
-        let (min_width, min_height) = MINIMUM.with(|slot| slot.get());
-        let (max_width, max_height) = MAXIMUM.with(|slot| slot.get());
+    fn apply_size_limits(window: &gtk::Window, minimum: (c_int, c_int), maximum: (c_int, c_int)) {
+        let (min_width, min_height) = minimum;
+        let (max_width, max_height) = maximum;
 
         // Zero means "no limit" in the ABI, while GDK wants a real maximum. A maximum below the
         // minimum is raised to it, as the Windows backend does.
@@ -467,10 +525,13 @@ mod platform {
         );
     }
 
-    pub fn create(params: &PhotinoInitParams) -> bool {
+    pub fn create(params: &PhotinoInitParams) -> u64 {
         if gtk::init().is_err() {
-            return false;
+            return 0;
         }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let _scope = scope_id(id);
 
         if let Ok(mut slot) = GTK_THREAD.lock() {
             *slot = Some(std::thread::current().id());
@@ -488,16 +549,15 @@ mod platform {
             window.set_default_size(params.width, params.height);
         }
 
-        MINIMUM.with(|slot| slot.set((params.min_width, params.min_height)));
-        MAXIMUM.with(|slot| slot.set((params.max_width, params.max_height)));
-        FULLSCREEN.with(|slot| slot.set(params.full_screen != 0));
+        let minimum = (params.min_width, params.min_height);
+        let maximum = (params.max_width, params.max_height);
 
         if params.min_width > 0
             || params.min_height > 0
             || params.max_width > 0
             || params.max_height > 0
         {
-            apply_size_limits(&window);
+            apply_size_limits(&window, minimum, maximum);
         }
 
         if params.use_os_default_location == 0 && (params.left != 0 || params.top != 0) {
@@ -559,8 +619,11 @@ mod platform {
 
         // The page may draw its own title bar, so the context menu is the only one WebKitGTK still
         // adds by itself; the flag is read per event, which lets the setting change after creation.
-        view.connect_context_menu(|_, _, _, _| !CONTEXT_MENU.with(|slot| slot.get()));
-        CONTEXT_MENU.with(|slot| slot.set(params.context_menu_enabled != 0));
+        let context_menu = params.context_menu_enabled != 0;
+        view.connect_context_menu(move |_, _, _, _| {
+            let _scope = scope_id(id);
+            !with(|window| window.context_menu).unwrap_or(true)
+        });
 
         // The defaults WebKit ships with are narrower than what Photino promises: pages fail to
         // load local files, write the clipboard or ask for a camera unless these are turned on.
@@ -609,9 +672,11 @@ mod platform {
 
         // Permission requests (camera, microphone, location, …) are answered here instead of
         // letting WebKit show a dialog the app cannot control.
-        GRANT_PERMISSIONS.with(|slot| slot.set(params.grant_browser_permissions != 0));
-        webkit2gtk::WebViewExt::connect_permission_request(&view, |_, request| {
-            if GRANT_PERMISSIONS.with(|slot| slot.get()) {
+        let grant_permissions = params.grant_browser_permissions != 0;
+        webkit2gtk::WebViewExt::connect_permission_request(&view, move |_, request| {
+            let _scope = scope_id(id);
+
+            if with(|window| window.grant_permissions).unwrap_or(grant_permissions) {
                 webkit2gtk::PermissionRequestExt::allow(request);
             } else {
                 webkit2gtk::PermissionRequestExt::deny(request);
@@ -629,20 +694,25 @@ mod platform {
         // The constructor's callbacks land in the slot; the handlers below read it per event, so a
         // later Photino_Set…Callback replaces one without reconnecting anything.
         CALLBACKS.with(|slot| {
-            *slot.borrow_mut() = Callbacks {
-                closing: params.closing_handler,
-                focus_in: params.focus_in_handler,
-                focus_out: params.focus_out_handler,
-                resized: params.resized_handler,
-                moved: params.moved_handler,
-                maximized: params.maximized_handler,
-                restored: params.restored_handler,
-                minimized: params.minimized_handler,
-                web_message: params.web_message_received_handler,
-            };
+            slot.borrow_mut().insert(
+                id,
+                Callbacks {
+                    closing: params.closing_handler,
+                    focus_in: params.focus_in_handler,
+                    focus_out: params.focus_out_handler,
+                    resized: params.resized_handler,
+                    moved: params.moved_handler,
+                    maximized: params.maximized_handler,
+                    restored: params.restored_handler,
+                    minimized: params.minimized_handler,
+                    web_message: params.web_message_received_handler,
+                },
+            );
         });
 
-        window.connect_delete_event(|_, _| {
+        window.connect_delete_event(move |_, _| {
+            let _scope = scope_id(id);
+
             // The managed side returns 1 to keep the window open and 0 to let it close.
             match callbacks().closing {
                 Some(callback) if callback() != 0 => glib::Propagation::Stop,
@@ -650,7 +720,9 @@ mod platform {
             }
         });
 
-        window.connect_focus_in_event(|_, _| {
+        window.connect_focus_in_event(move |_, _| {
+            let _scope = scope_id(id);
+
             if let Some(callback) = callbacks().focus_in {
                 callback();
             }
@@ -658,7 +730,9 @@ mod platform {
             glib::Propagation::Proceed
         });
 
-        window.connect_focus_out_event(|_, _| {
+        window.connect_focus_out_event(move |_, _| {
+            let _scope = scope_id(id);
+
             if let Some(callback) = callbacks().focus_out {
                 callback();
             }
@@ -666,7 +740,9 @@ mod platform {
             glib::Propagation::Proceed
         });
 
-        window.connect_configure_event(|_, event| {
+        window.connect_configure_event(move |_, event| {
+            let _scope = scope_id(id);
+
             let (x, y) = (event.position().0, event.position().1);
             let (width, height) = (event.size().0 as i32, event.size().1 as i32);
             let stored = callbacks();
@@ -682,17 +758,21 @@ mod platform {
             false.into()
         });
 
-        window.connect_window_state_event(|_, event| {
+        window.connect_window_state_event(move |_, event| {
             use gtk::gdk::WindowState;
+
+            let _scope = scope_id(id);
 
             let state = event.new_window_state();
             let now_maximized = state.contains(WindowState::MAXIMIZED);
             let now_minimized = state.contains(WindowState::ICONIFIED);
-            FULLSCREEN.with(|slot| slot.set(state.contains(WindowState::FULLSCREEN)));
+            let fullscreen = state.contains(WindowState::FULLSCREEN);
 
-            let (was_maximized, was_minimized) = STATE.with(|slot| {
-                std::mem::replace(&mut *slot.borrow_mut(), (now_maximized, now_minimized))
-            });
+            let (was_maximized, was_minimized) = with_mut(|window| {
+                window.fullscreen = fullscreen;
+                std::mem::replace(&mut window.state, (now_maximized, now_minimized))
+            })
+            .unwrap_or((false, false));
 
             if now_maximized != was_maximized {
                 let callback = if now_maximized {
@@ -741,30 +821,54 @@ mod platform {
             window.iconify();
         }
 
-        CURRENT.with(|slot| {
-            *slot.borrow_mut() = Some(Window {
-                window,
-                view,
-                title,
-            })
+        WINDOWS.with(|slot| {
+            slot.borrow_mut().insert(
+                id,
+                Window {
+                    window,
+                    view,
+                    title,
+                    state: (params.maximized != 0, params.minimized != 0),
+                    context_menu,
+                    minimum,
+                    maximum,
+                    fullscreen: params.full_screen != 0,
+                    grant_permissions,
+                    owns_loop: false,
+                },
+            );
         });
 
         // A tray icon requested while the app was starting can be built now that the toolkit is
         // up and this thread owns it.
         build_pending_tray();
 
-        true
+        id
     }
 
     pub fn destroy() {
-        CURRENT.with(|slot| {
-            if let Some(window) = slot.borrow_mut().take() {
-                window.window.close();
-            }
-        });
+        let Some(id) = active() else {
+            return;
+        };
+
+        let window = WINDOWS.with(|slot| slot.borrow_mut().remove(&id));
+
+        if let Some(window) = window {
+            window.window.close();
+        }
     }
 
     pub fn run() {
+        // The window that pumps the main loop owns it: the process ends when that window is closed,
+        // and closing any other window only closes that window.
+        if let Some(id) = active() {
+            WINDOWS.with(|slot| {
+                if let Some(window) = slot.borrow_mut().get_mut(&id) {
+                    window.owns_loop = true;
+                }
+            });
+        }
+
         gtk::main();
     }
 
@@ -845,20 +949,21 @@ mod platform {
     }
 
     pub fn set_min_size(width: c_int, height: c_int) {
-        MINIMUM.with(|slot| slot.set((width, height)));
-        with(|window| apply_size_limits(&window.window));
+        with_mut(|window| {
+            window.minimum = (width, height);
+            apply_size_limits(&window.window, window.minimum, window.maximum);
+        });
     }
 
     pub fn set_max_size(width: c_int, height: c_int) {
-        MAXIMUM.with(|slot| slot.set((width, height)));
-
-        with(|window| {
-            apply_size_limits(&window.window);
+        with_mut(|window| {
+            window.maximum = (width, height);
+            apply_size_limits(&window.window, window.minimum, window.maximum);
 
             // The hints only apply to the next resize the window manager makes, so a window that
             // is already larger is brought back under the limit here.
             let (current_width, current_height) = window.window.size();
-            let (min_width, min_height) = MINIMUM.with(|slot| slot.get());
+            let (min_width, min_height) = window.minimum;
             let target_width = if width > 0 {
                 current_width.min(width).max(min_width.max(0))
             } else {
@@ -954,9 +1059,9 @@ mod platform {
     }
 
     pub fn set_full_screen(full: bool) {
-        FULLSCREEN.with(|slot| slot.set(full));
+        with_mut(|window| {
+            window.fullscreen = full;
 
-        with(|window| {
             if full {
                 window.window.fullscreen();
             } else {
@@ -968,7 +1073,7 @@ mod platform {
     pub fn get_full_screen() -> bool {
         // The window manager may take a moment to apply the change, so the requested state is what
         // the managed side reads back; a state event updates it when the window manager reports.
-        FULLSCREEN.with(|slot| slot.get())
+        with(|window| window.fullscreen).unwrap_or(false)
     }
 
     pub fn restore() {
@@ -976,8 +1081,15 @@ mod platform {
     }
 
     pub fn close() {
+        let owns_loop = with(|window| window.owns_loop).unwrap_or(true);
+
         with(|window| window.window.close());
-        quit();
+
+        // Ending the main loop takes the whole process down, so only the window that started it
+        // does that; a popup or a floating button just closes.
+        if owns_loop {
+            quit();
+        }
     }
 
     pub fn focus() {
@@ -1356,7 +1468,7 @@ mod platform {
     }
 
     pub fn set_context_menu(enabled: bool) {
-        CONTEXT_MENU.with(|slot| slot.set(enabled));
+        with_mut(|window| window.context_menu = enabled);
     }
 
     pub fn set_closing_callback(callback: Option<ClosingCallback>) {
@@ -1723,6 +1835,12 @@ mod platform {
 
         for name in names.iter().filter(|name| !name.is_null()) {
             let scheme = text(*name).unwrap_or_default();
+
+            // Every window shares one web context, so the scheme is only registered the first time;
+            // the handler it carries serves all of them.
+            if !REGISTERED.with(|slot| slot.borrow_mut().insert(scheme.clone())) {
+                continue;
+            }
 
             context.register_uri_scheme(&scheme, move |request| {
                 let Some(legacy) = handler else {

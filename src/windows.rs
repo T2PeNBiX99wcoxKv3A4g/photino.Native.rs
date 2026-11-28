@@ -1,7 +1,9 @@
 // Windows backend: an HWND and WebView2 behind the same ABI as the other platforms.
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::c_int;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -42,13 +44,18 @@ pub struct Window {
     /// The style and frame a full-screen window goes back to.
     pub windowed_style: WINDOW_STYLE,
     pub windowed_rect: RECT,
+    /// The last state `WM_SIZE` reported, so a restore is only announced once.
+    pub maximized_seen: bool,
+    pub minimized_seen: bool,
+    /// Whether destroying this window ends the process. The window that pumps the message loop
+    /// owns it; a popup or a floating button does not.
+    pub owns_loop: bool,
 }
 
-/// The window and its WebView2 objects. Every WebView2 call is made on the thread that owns the
+/// One window and its WebView2 objects. Every WebView2 call is made on the thread that owns the
 /// window, so sharing them between threads is safe as long as that holds.
-/// The window and its WebView2 objects.
 ///
-/// SAFETY: every access goes through `CURRENT`, and the calls that follow either touch only plain
+/// SAFETY: every access goes through `WINDOWS`, and the calls that follow either touch only plain
 /// data (title, size, flags) or are made on the thread that owns the window — the managed layer
 /// marshals through `Photino_Invoke`, and `webview()`/`controller()` refuse to hand out an object
 /// anywhere else. Sharing is what the command surface needs (a worker thread asks for a size, the
@@ -57,7 +64,74 @@ struct Shared(Window);
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
+/// The windows this process owns, keyed by the id the constructor hands the managed side.
+static WINDOWS: Mutex<Option<HashMap<u64, Shared>>> = Mutex::new(None);
+
+/// The id the next window gets. The managed side keeps it as its native instance, so it is never 0.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The window the code running on this thread is about: set for the duration of an export, a
+    /// window procedure and a browser callback, and cleared afterwards. Code that runs outside one
+    /// therefore finds no window instead of quietly acting on another one.
+    static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Restores the window the thread was about when the scope was opened.
+pub struct Scope(Option<u64>);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Marks the window the managed side named as the one the code inside the scope is about.
+pub fn scope(instance: *mut c_void) -> Scope {
+    let id = instance as u64;
+    let previous = ACTIVE.with(|slot| slot.replace((id != 0).then_some(id)));
+    Scope(previous)
+}
+
+/// The same, for a callback that knows the window's id rather than the pointer.
+fn scope_id(id: u64) -> Scope {
+    let previous = ACTIVE.with(|slot| slot.replace(Some(id)));
+    Scope(previous)
+}
+
+/// The window this thread is about.
+fn active() -> Option<u64> {
+    ACTIVE.with(|slot| slot.get())
+}
+
+/// The id of the window with this handle.
+fn id_of(hwnd: HWND) -> Option<u64> {
+    let windows = WINDOWS.lock().ok()?;
+
+    windows
+        .as_ref()?
+        .iter()
+        .find(|(_, shared)| shared.0.hwnd == hwnd)
+        .map(|(id, _)| *id)
+}
+
+/// Drops a window that no longer exists, and reports whether it was the one that pumped the loop.
+fn forget(id: u64) -> Option<bool> {
+    let owned_loop = WINDOWS
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.as_mut().and_then(|map| map.remove(&id)))
+        .map(|shared| shared.0.owns_loop)
+        .unwrap_or(false);
+
+    if let Ok(mut slot) = CALLBACKS.lock() {
+        if let Some(map) = slot.as_mut() {
+            map.remove(&id);
+        }
+    }
+
+    Some(owned_loop)
+}
 
 #[derive(Clone, Copy)]
 struct Callbacks {
@@ -72,35 +146,53 @@ struct Callbacks {
     web_message: Option<MessageCallback>,
 }
 
-static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
+/// The callbacks of every window, by the id the constructor handed out.
+static CALLBACKS: Mutex<Option<HashMap<u64, Callbacks>>> = Mutex::new(None);
 
-/// The last state WM_SIZE reported for this window, so a restore is only announced once.
-static WAS_MAXIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WAS_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// One waiter per posted invoke. Several threads can be waiting at once, so a single slot would
 /// let one caller's completion wake another caller while its own work is still queued.
-static INVOKE_WAITERS: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<()>>>,
-> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-static INVOKE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static INVOKE_WAITERS: std::sync::LazyLock<Mutex<HashMap<u64, std::sync::mpsc::Sender<()>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static INVOKE_NEXT: AtomicU64 = AtomicU64::new(1);
 const WM_INVOKE: u32 = WM_USER + 2;
 const WM_SEND_MESSAGE: u32 = WM_USER + 3;
 const WM_RESOURCE_REPLY: u32 = WM_USER + 4;
 
 fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
-    let guard = CURRENT.lock().ok()?;
-    guard.as_ref().map(|shared| work(&shared.0))
+    let id = active()?;
+    let windows = WINDOWS.lock().ok()?;
+
+    windows.as_ref()?.get(&id).map(|shared| work(&shared.0))
 }
 
 fn with_mut<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
-    let mut guard = CURRENT.lock().ok()?;
-    guard.as_mut().map(|shared| work(&mut shared.0))
+    let id = active()?;
+    let mut windows = WINDOWS.lock().ok()?;
+
+    windows
+        .as_mut()?
+        .get_mut(&id)
+        .map(|shared| work(&mut shared.0))
 }
 
 /// The window handle, copied out so nothing holds the lock while a Win32 call can send messages
 /// back into `wnd_proc` (a move or a resize does, and the lock is not reentrant).
 fn hwnd() -> Option<HWND> {
     with(|window| window.hwnd)
+}
+
+/// A handle of any live window, for the parts that belong to the process rather than to one window:
+/// the tray icon and the global hot keys have no window of their own to report through.
+fn any_hwnd() -> Option<HWND> {
+    hwnd().or_else(|| {
+        let windows = WINDOWS.lock().ok()?;
+
+        windows
+            .as_ref()?
+            .values()
+            .next()
+            .map(|shared| shared.0.hwnd)
+    })
 }
 
 /// Whether the calling thread is the one that created the window. WebView2 refuses to be called
@@ -133,11 +225,16 @@ fn controller() -> Option<ICoreWebView2Controller> {
     with(|window| window.controller.clone()).flatten()
 }
 
-/// A snapshot of the callbacks the managed side handed over. Copying them out releases the lock
-/// before anything is called, so a handler that registers another callback (or triggers a resize)
-/// cannot deadlock against the slot it is being called from.
+/// A snapshot of the callbacks one window handed over. Copying them out releases the lock before
+/// anything is called, so a handler that registers another callback (or triggers a resize) cannot
+/// deadlock against the slot it is being called from.
 fn callbacks() -> Option<Callbacks> {
-    CALLBACKS.lock().ok().and_then(|guard| *guard)
+    let id = active()?;
+
+    CALLBACKS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|map| map.get(&id).copied()))
 }
 
 /// Runs the callbacks the managed side handed over, if any were stored for this kind.
@@ -179,6 +276,11 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Everything below is about one window; the id is resolved once, from the handle the message
+    // arrived on, and the helpers find the rest through it.
+    let id = id_of(hwnd);
+    let _scope = id.map(scope_id);
+
     match message {
         WM_CLOSE => {
             let allowed = closing_allowed();
@@ -192,7 +294,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             trace("WM_DESTROY");
-            PostQuitMessage(0);
+
+            // The window is gone, so its state goes with it. Only the window that pumps the loop
+            // ends the process; closing a popup or a floating button must not.
+            let owned_loop = id.and_then(forget).unwrap_or(false);
+
+            if owned_loop {
+                PostQuitMessage(0);
+            }
+
             LRESULT(0)
         }
         WM_SIZE => {
@@ -212,8 +322,13 @@ unsafe extern "system" fn wnd_proc(
             let maximized = wparam.0 as u32 == SIZE_MAXIMIZED;
             let minimized = wparam.0 as u32 == SIZE_MINIMIZED;
 
-            let was_maximized = WAS_MAXIMIZED.swap(maximized, Ordering::Relaxed);
-            let was_minimized = WAS_MINIMIZED.swap(minimized, Ordering::Relaxed);
+            let (was_maximized, was_minimized) = with_mut(|window| {
+                let seen = (window.maximized_seen, window.minimized_seen);
+                window.maximized_seen = maximized;
+                window.minimized_seen = minimized;
+                seen
+            })
+            .unwrap_or((false, false));
 
             if maximized && !was_maximized {
                 call(|callbacks| callbacks.maximized);
@@ -438,16 +553,17 @@ pub fn set_webview2_runtime_path(path: &str) {
     }
 }
 
-/// The window waiting for the environment. The environment can finish before or after the window
-/// exists, so both orders have to work.
-struct WaitingSlot(Option<(HWND, WebViewConfig)>);
+/// The windows waiting for the environment. The environment can finish before or after a window
+/// exists, so both orders have to work — and a second window can be waiting while the first one is
+/// already attached.
+struct WaitingSlot(HashMap<u64, (HWND, WebViewConfig)>);
 
 // SAFETY: plain data (a window handle, the startup values) moved between the message loop and the
 // environment callback; nothing in it is dereferenced off the window thread.
 unsafe impl Send for WaitingSlot {}
 unsafe impl Sync for WaitingSlot {}
 
-static WAITING: Mutex<WaitingSlot> = Mutex::new(WaitingSlot(None));
+static WAITING: Mutex<Option<WaitingSlot>> = Mutex::new(None);
 
 /// The handler the constructor carried, for callers that have not switched to
 /// `Photino_SetResourceHandler`.
@@ -479,9 +595,21 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
                 slot.0 = Some((requested.clone(), environment.clone()));
             }
 
-            let waiting = WAITING.lock().ok().and_then(|mut slot| slot.0.take());
+            // Every window that was waiting for this environment can be attached now.
+            let waiting: Vec<(HWND, WebViewConfig)> = WAITING
+                .lock()
+                .ok()
+                .and_then(|mut slot| {
+                    slot.get_or_insert_with(|| WaitingSlot(HashMap::new()))
+                        .0
+                        .drain()
+                        .map(|(_, waiting)| waiting)
+                        .collect::<Vec<_>>()
+                        .into()
+                })
+                .unwrap_or_default();
 
-            if let Some((hwnd, config)) = waiting {
+            for (hwnd, config) in waiting {
                 create_controller(&environment, hwnd, config, pending_schemes.clone());
             }
 
@@ -597,6 +725,9 @@ struct Deferred {
     environment: ICoreWebView2Environment,
     args: ICoreWebView2WebResourceRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
+    /// The window the request came from: the answer is completed on its thread, and the managed
+    /// side names no window when it replies.
+    hwnd: HWND,
 }
 
 // SAFETY: the map and its objects are only touched on the window's thread — the handler and the
@@ -707,13 +838,21 @@ fn finish(
 /// The answer to a request that was left open: set it on the window thread, where WebView2 expects
 /// it, and complete the request there.
 pub fn reply_resource(id: u64, answer: *mut WebResourceResponse) {
-    let Some(hwnd) = hwnd() else {
+    // The managed side names no window when it answers, so the request says which one it came from.
+    let owner = DEFERRED.lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .and_then(|map| map.get(&id))
+            .map(|deferred| deferred.hwnd)
+    });
+
+    let Some(hwnd) = hwnd().or(owner) else {
         // SAFETY: nothing will read the answer, so it is just freed.
         unsafe { free_answer(answer, free_managed) };
         return;
     };
 
-    if on_window_thread() {
+    // SAFETY: only reads the thread that owns the handle.
+    if unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() } {
         complete_resource(id, answer);
         return;
     }
@@ -910,6 +1049,7 @@ fn serve_resource(
                                     environment: environment.clone(),
                                     args: args.clone(),
                                     deferral,
+                                    hwnd: hwnd().unwrap_or_default(),
                                 },
                             );
                     }
@@ -945,8 +1085,14 @@ fn create_controller(
     let environment = environment.clone();
     let controller_environment = environment.clone();
 
+    // The completion handler runs after other windows may have been created, so the id is resolved
+    // from the handle and re-established for the whole callback.
+    let id = id_of(hwnd);
+
     let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |result, controller| {
+            let _scope = id.map(scope_id);
+
             if let Err(error) = &result {
                 trace(&format!("controller failed: {:?}", error));
             }
@@ -1007,6 +1153,8 @@ fn create_controller(
                     let served = environment.clone();
                     let resource_handler = webview2_com::WebResourceRequestedEventHandler::create(
                         Box::new(move |_sender, args| {
+                            let _scope = id.map(scope_id);
+
                             if let Some(args) = args {
                                 serve_resource(&served, &args);
                             }
@@ -1029,7 +1177,9 @@ fn create_controller(
 
                 let mut token = Default::default();
                 let message_handler = webview2_com::WebMessageReceivedEventHandler::create(
-                    Box::new(|_sender, args| {
+                    Box::new(move |_sender, args| {
+                        let _scope = id.map(scope_id);
+
                         if let Some(args) = args {
                             let mut raw = PWSTR::null();
                             if args.TryGetWebMessageAsString(&mut raw).is_ok() {
@@ -1088,30 +1238,41 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
 
     if let Some(environment) = environment {
         create_controller(&environment, hwnd, config, scheme_names(params));
-    } else if let Ok(mut slot) = WAITING.lock() {
-        slot.0 = Some((hwnd, config));
+    } else if let (Some(id), Ok(mut slot)) = (id_of(hwnd), WAITING.lock()) {
+        slot.get_or_insert_with(|| WaitingSlot(HashMap::new()))
+            .0
+            .insert(id, (hwnd, config));
     }
 }
 
-pub fn create(params: &PhotinoInitParams) -> bool {
+pub fn create(params: &PhotinoInitParams) -> u64 {
     mark("create: entry");
+
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
     // SAFETY: the caller runs this on the thread that will pump the message loop.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
+        // The window does not exist yet, but everything below is about it; `center()` and the
+        // browser attachment both find it through the scope.
+        let _scope = scope_id(id);
+
         if let Ok(mut guard) = CALLBACKS.lock() {
-            *guard = Some(Callbacks {
-                closing: params.closing_handler,
-                focus_in: params.focus_in_handler,
-                focus_out: params.focus_out_handler,
-                resized: params.resized_handler,
-                moved: params.moved_handler,
-                maximized: params.maximized_handler,
-                restored: params.restored_handler,
-                minimized: params.minimized_handler,
-                web_message: params.web_message_received_handler,
-            });
+            guard.get_or_insert_with(HashMap::new).insert(
+                id,
+                Callbacks {
+                    closing: params.closing_handler,
+                    focus_in: params.focus_in_handler,
+                    focus_out: params.focus_out_handler,
+                    resized: params.resized_handler,
+                    moved: params.moved_handler,
+                    maximized: params.maximized_handler,
+                    restored: params.restored_handler,
+                    minimized: params.minimized_handler,
+                    web_message: params.web_message_received_handler,
+                },
+            );
         }
 
         let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -1195,28 +1356,41 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         mark("window created");
         let Ok(hwnd) = hwnd else {
             trace("create: CreateWindowExW failed");
-            return false;
+
+            if let Ok(mut slot) = CALLBACKS.lock() {
+                if let Some(map) = slot.as_mut() {
+                    map.remove(&id);
+                }
+            }
+
+            return 0;
         };
 
-        if let Ok(mut slot) = CURRENT.lock() {
-            *slot = Some(Shared(Window {
-                hwnd,
-                webview: None,
-                controller: None,
-                title,
-                minimum: (params.min_width, params.min_height),
-                maximum: (params.max_width, params.max_height),
-                app_id,
-                icon: text(params.window_icon_file),
-                fullscreen,
-                windowed_style,
-                windowed_rect: RECT {
-                    left: params.left,
-                    top: params.top,
-                    right: params.left + width,
-                    bottom: params.top + height,
-                },
-            }));
+        if let Ok(mut slot) = WINDOWS.lock() {
+            slot.get_or_insert_with(HashMap::new).insert(
+                id,
+                Shared(Window {
+                    hwnd,
+                    webview: None,
+                    controller: None,
+                    title,
+                    minimum: (params.min_width, params.min_height),
+                    maximum: (params.max_width, params.max_height),
+                    app_id,
+                    icon: text(params.window_icon_file),
+                    fullscreen,
+                    windowed_style,
+                    windowed_rect: RECT {
+                        left: params.left,
+                        top: params.top,
+                        right: params.left + width,
+                        bottom: params.top + height,
+                    },
+                    maximized_seen: params.maximized != 0,
+                    minimized_seen: params.minimized != 0,
+                    owns_loop: false,
+                }),
+            );
         }
 
         if fullscreen {
@@ -1248,7 +1422,7 @@ pub fn create(params: &PhotinoInitParams) -> bool {
     tray::build_pending();
     hotkeys::apply_pending();
 
-    true
+    id
 }
 
 pub fn destroy() {
@@ -1261,7 +1435,17 @@ pub fn destroy() {
 }
 
 pub fn run() {
-    // SAFETY: the standard message loop for the window created above.
+    // The window that pumps the loop owns it: the process ends when that window is destroyed, and
+    // closing any other window only closes that window.
+    if let Some(id) = active() {
+        if let Ok(mut slot) = WINDOWS.lock() {
+            if let Some(window) = slot.as_mut().and_then(|map| map.get_mut(&id)) {
+                window.0.owns_loop = true;
+            }
+        }
+    }
+
+    // SAFETY: the standard message loop for the windows created above.
     unsafe {
         let mut message = MSG::default();
 
@@ -1808,8 +1992,12 @@ pub fn set_dev_tools(enabled: bool) {
 /// Replaces one callback the managed side owns. The window keeps them in one slot, so a later
 /// registration takes effect for the next event, exactly like the constructor's callbacks.
 fn update(change: impl FnOnce(&mut Callbacks)) {
+    let Some(id) = active() else {
+        return;
+    };
+
     if let Ok(mut guard) = CALLBACKS.lock() {
-        if let Some(callbacks) = guard.as_mut() {
+        if let Some(callbacks) = guard.as_mut().and_then(|map| map.get_mut(&id)) {
             change(callbacks);
         }
     }

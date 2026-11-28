@@ -18,8 +18,15 @@ use crate::macos_backend as host;
 mod unsupported {
     use super::*;
 
-    pub fn create(_params: &PhotinoInitParams) -> bool {
-        false
+    /// Stands in for the platform's window scope, which this build has no windows for.
+    pub struct Scope;
+
+    pub fn scope(_instance: *mut c_void) -> Scope {
+        Scope
+    }
+
+    pub fn create(_params: &PhotinoInitParams) -> u64 {
+        0
     }
 
     pub fn destroy() {}
@@ -222,18 +229,24 @@ pub extern "C" fn Photino_ctor(params: *mut PhotinoInitParams) -> *mut c_void {
 
     store_settings(params);
 
-    if !host::create(params) {
+    let id = host::create(params);
+
+    if id == 0 {
         return ptr::null_mut();
     }
 
     host::register_schemes(&params.custom_scheme_names, params.custom_scheme_handler);
 
-    // A token for the managed side to hold; the window itself lives on this thread.
-    Box::into_raw(Box::new(0u8)).cast()
+    // The window's id, which the managed side holds as its native instance. It starts at 1, so the
+    // managed side's "has the window been created yet" test on a null pointer keeps working, and
+    // every later call names the window it is about.
+    id as usize as *mut c_void
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_dtor(_instance: *mut c_void) {
+pub extern "C" fn Photino_dtor(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::destroy();
 }
 
@@ -244,15 +257,16 @@ pub extern "C" fn Photino_register_win32(_hinstance: *mut c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_getHwnd_win32(_instance: *mut c_void) -> *mut c_void {
+pub extern "C" fn Photino_getHwnd_win32(instance: *mut c_void) -> *mut c_void {
+    let _scope = host::scope(instance);
+
     host::handle()
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_setWebView2RuntimePath_win32(
-    _instance: *mut c_void,
-    path: *const c_char,
-) {
+pub extern "C" fn Photino_setWebView2RuntimePath_win32(instance: *mut c_void, path: *const c_char) {
+    let _scope = host::scope(instance);
+
     #[cfg(windows)]
     crate::windows_backend::set_webview2_runtime_path(&string(path));
 
@@ -264,99 +278,137 @@ pub extern "C" fn Photino_setWebView2RuntimePath_win32(
 pub extern "C" fn Photino_register_mac() {}
 
 #[no_mangle]
-pub extern "C" fn Photino_getGtkWindow_linux(_instance: *mut c_void) -> *mut c_void {
+pub extern "C" fn Photino_getGtkWindow_linux(instance: *mut c_void) -> *mut c_void {
+    let _scope = host::scope(instance);
+
     host::handle()
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_WaitForExit(_instance: *mut c_void) {
+pub extern "C" fn Photino_WaitForExit(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::run();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_Center(_instance: *mut c_void) {
+pub extern "C" fn Photino_Center(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::center();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_ClearBrowserAutoFill(_instance: *mut c_void) {
+pub extern "C" fn Photino_ClearBrowserAutoFill(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::clear_browser_autofill();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_Focus(_instance: *mut c_void) {
+pub extern "C" fn Photino_Focus(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::focus();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_Close(_instance: *mut c_void) {
+pub extern "C" fn Photino_Close(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::close();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_Restore(_instance: *mut c_void) {
+pub extern "C" fn Photino_Restore(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::restore();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_NavigateToUrl(_instance: *mut c_void, url: *const c_char) {
+pub extern "C" fn Photino_NavigateToUrl(instance: *mut c_void, url: *const c_char) {
+    let _scope = host::scope(instance);
+
     host::navigate_to_url(&string(url));
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_NavigateToString(_instance: *mut c_void, content: *const c_char) {
+pub extern "C" fn Photino_NavigateToString(instance: *mut c_void, content: *const c_char) {
+    let _scope = host::scope(instance);
+
     host::navigate_to_string(&string(content));
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SendWebMessage(_instance: *mut c_void, message: *const c_char) {
+pub extern "C" fn Photino_SendWebMessage(instance: *mut c_void, message: *const c_char) {
+    let _scope = host::scope(instance);
+
     host::send_web_message(&string(message));
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_ExecuteScript(_instance: *mut c_void, script: *const c_char) -> u8 {
+pub extern "C" fn Photino_ExecuteScript(instance: *mut c_void, script: *const c_char) -> u8 {
+    let _scope = host::scope(instance);
+
     u8::from(host::execute_script(&string(script)))
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_Invoke(_instance: *mut c_void, action: Option<Action>) {
+pub extern "C" fn Photino_Invoke(instance: *mut c_void, action: Option<Action>) {
+    let _scope = host::scope(instance);
+
     if let Some(action) = action {
         host::invoke(action);
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetTitle(_instance: *mut c_void, title: *const c_char) {
+pub extern "C" fn Photino_SetTitle(instance: *mut c_void, title: *const c_char) {
+    let _scope = host::scope(instance);
+
     host::set_title(&string(title));
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetTitle(_instance: *mut c_void) -> *mut c_char {
+pub extern "C" fn Photino_GetTitle(instance: *mut c_void) -> *mut c_char {
+    let _scope = host::scope(instance);
+
     to_c(host::get_title())
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetSize(_instance: *mut c_void, width: c_int, height: c_int) {
+pub extern "C" fn Photino_SetSize(instance: *mut c_void, width: c_int, height: c_int) {
+    let _scope = host::scope(instance);
+
     host::set_size(width, height);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMinSize(_instance: *mut c_void, width: c_int, height: c_int) {
+pub extern "C" fn Photino_SetMinSize(instance: *mut c_void, width: c_int, height: c_int) {
+    let _scope = host::scope(instance);
+
     host::set_min_size(width, height);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMaxSize(_instance: *mut c_void, width: c_int, height: c_int) {
+pub extern "C" fn Photino_SetMaxSize(instance: *mut c_void, width: c_int, height: c_int) {
+    let _scope = host::scope(instance);
+
     host::set_max_size(width, height);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetPosition(_instance: *mut c_void, x: c_int, y: c_int) {
+pub extern "C" fn Photino_SetPosition(instance: *mut c_void, x: c_int, y: c_int) {
+    let _scope = host::scope(instance);
+
     host::set_position(x, y);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetSize(_instance: *mut c_void, width: *mut c_int, height: *mut c_int) {
+pub extern "C" fn Photino_GetSize(instance: *mut c_void, width: *mut c_int, height: *mut c_int) {
+    let _scope = host::scope(instance);
+
     let (w, h) = host::get_size();
     if !width.is_null() {
         unsafe { *width = w };
@@ -367,7 +419,9 @@ pub extern "C" fn Photino_GetSize(_instance: *mut c_void, width: *mut c_int, hei
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetPosition(_instance: *mut c_void, x: *mut c_int, y: *mut c_int) {
+pub extern "C" fn Photino_GetPosition(instance: *mut c_void, x: *mut c_int, y: *mut c_int) {
+    let _scope = host::scope(instance);
+
     let (px, py) = host::get_position();
     if !x.is_null() {
         unsafe { *x = px };
@@ -378,144 +432,192 @@ pub extern "C" fn Photino_GetPosition(_instance: *mut c_void, x: *mut c_int, y: 
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetResizable(_instance: *mut c_void, resizable: u8) {
+pub extern "C" fn Photino_SetResizable(instance: *mut c_void, resizable: u8) {
+    let _scope = host::scope(instance);
+
     host::set_resizable(resizable != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetResizable(_instance: *mut c_void, resizable: *mut u8) {
+pub extern "C" fn Photino_GetResizable(instance: *mut c_void, resizable: *mut u8) {
+    let _scope = host::scope(instance);
+
     if !resizable.is_null() {
         unsafe { *resizable = u8::from(host::get_resizable()) };
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetTopmost(_instance: *mut c_void, topmost: u8) {
+pub extern "C" fn Photino_SetTopmost(instance: *mut c_void, topmost: u8) {
+    let _scope = host::scope(instance);
+
     host::set_topmost(topmost != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetTopmost(_instance: *mut c_void, topmost: *mut u8) {
+pub extern "C" fn Photino_GetTopmost(instance: *mut c_void, topmost: *mut u8) {
+    let _scope = host::scope(instance);
+
     if !topmost.is_null() {
         unsafe { *topmost = u8::from(host::get_topmost()) };
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMinimized(_instance: *mut c_void, minimized: u8) {
+pub extern "C" fn Photino_SetMinimized(instance: *mut c_void, minimized: u8) {
+    let _scope = host::scope(instance);
+
     host::set_minimized(minimized != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetMinimized(_instance: *mut c_void, minimized: *mut u8) {
+pub extern "C" fn Photino_GetMinimized(instance: *mut c_void, minimized: *mut u8) {
+    let _scope = host::scope(instance);
+
     if !minimized.is_null() {
         unsafe { *minimized = u8::from(host::get_minimized()) };
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMaximized(_instance: *mut c_void, maximized: u8) {
+pub extern "C" fn Photino_SetMaximized(instance: *mut c_void, maximized: u8) {
+    let _scope = host::scope(instance);
+
     host::set_maximized(maximized != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetMaximized(_instance: *mut c_void, maximized: *mut u8) {
+pub extern "C" fn Photino_GetMaximized(instance: *mut c_void, maximized: *mut u8) {
+    let _scope = host::scope(instance);
+
     if !maximized.is_null() {
         unsafe { *maximized = u8::from(host::get_maximized()) };
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetFullScreen(_instance: *mut c_void, full_screen: u8) {
+pub extern "C" fn Photino_SetFullScreen(instance: *mut c_void, full_screen: u8) {
+    let _scope = host::scope(instance);
+
     host::set_full_screen(full_screen != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetFullScreen(_instance: *mut c_void, full_screen: *mut u8) {
+pub extern "C" fn Photino_GetFullScreen(instance: *mut c_void, full_screen: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(host::get_full_screen(), full_screen);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetTransparentEnabled(_instance: *mut c_void, enabled: u8) {
+pub extern "C" fn Photino_SetTransparentEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
     update_settings(|settings| settings.transparent = enabled != 0);
     host::set_transparent(enabled != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetTransparentEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetTransparentEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.transparent), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetContextMenuEnabled(_instance: *mut c_void, enabled: u8) {
+pub extern "C" fn Photino_SetContextMenuEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
     update_settings(|settings| settings.context_menu = enabled != 0);
     host::set_context_menu(enabled != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetContextMenuEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetContextMenuEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.context_menu), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetDevToolsEnabled(_instance: *mut c_void, enabled: u8) {
+pub extern "C" fn Photino_SetDevToolsEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
     update_settings(|settings| settings.dev_tools = enabled != 0);
     host::set_dev_tools(enabled != 0);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetDevToolsEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetDevToolsEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.dev_tools), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetIconFile(_instance: *mut c_void, filename: *const c_char) {
+pub extern "C" fn Photino_SetIconFile(instance: *mut c_void, filename: *const c_char) {
+    let _scope = host::scope(instance);
+
     host::set_icon_file(&string(filename));
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetZoom(_instance: *mut c_void, zoom: c_int) {
+pub extern "C" fn Photino_SetZoom(instance: *mut c_void, zoom: c_int) {
+    let _scope = host::scope(instance);
+
     host::set_zoom(zoom);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetZoom(_instance: *mut c_void, zoom: *mut c_int) {
+pub extern "C" fn Photino_GetZoom(instance: *mut c_void, zoom: *mut c_int) {
+    let _scope = host::scope(instance);
+
     if !zoom.is_null() {
         unsafe { *zoom = host::get_zoom() };
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetScreenDpi(_instance: *mut c_void) -> u32 {
+pub extern "C" fn Photino_GetScreenDpi(instance: *mut c_void) -> u32 {
+    let _scope = host::scope(instance);
+
     host::screen_dpi()
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_GetAllMonitors(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<MonitorsCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     if let Some(callback) = callback {
         host::monitors(callback);
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_StartDragging(_instance: *mut c_void) {
+pub extern "C" fn Photino_StartDragging(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::start_dragging();
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_StartResizing(_instance: *mut c_void, hit_test: c_int) {
+pub extern "C" fn Photino_StartResizing(instance: *mut c_void, hit_test: c_int) {
+    let _scope = host::scope(instance);
+
     host::start_resizing(hit_test);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowNotification(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     title: *const c_char,
     body: *const c_char,
 ) {
+    let _scope = host::scope(instance);
+
     host::show_notification(&string(title), &string(body));
 }
 
@@ -523,11 +625,13 @@ pub extern "C" fn Photino_ShowNotification(
 /// The managed side calls this before the first notification; the window is not needed.
 #[no_mangle]
 pub extern "C" fn Photino_ConfigureNotifications(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     app_id: *const c_char,
     icon: *const c_char,
     enabled: u8,
 ) {
+    let _scope = host::scope(instance);
+
     host::configure_notifications(&string(app_id), &string(icon), enabled != 0);
 }
 
@@ -536,7 +640,7 @@ pub extern "C" fn Photino_ConfigureNotifications(
 /// attribution line. Returns 1 when the notification was handed to the platform.
 #[no_mangle]
 pub extern "C" fn Photino_ShowNotificationEx(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     title: *const c_char,
     body: *const c_char,
     action: *const c_char,
@@ -545,6 +649,8 @@ pub extern "C" fn Photino_ShowNotificationEx(
     attribution: *const c_char,
     callback: Option<NotificationCallback>,
 ) -> u8 {
+    let _scope = host::scope(instance);
+
     u8::from(host::show_notification_ex(
         &string(title),
         &string(body),
@@ -559,10 +665,12 @@ pub extern "C" fn Photino_ShowNotificationEx(
 /// Answers a scheme request that the handler left open, as `Photino_ReplyResource` describes.
 #[no_mangle]
 pub extern "C" fn Photino_ReplyResource(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     request_id: u64,
     answer: *mut WebResourceResponse,
 ) {
+    let _scope = host::scope(instance);
+
     host::reply_resource(request_id, answer);
 }
 
@@ -570,12 +678,14 @@ pub extern "C" fn Photino_ReplyResource(
 /// that is just "-" for a separator. Returns 1 when the icon exists.
 #[no_mangle]
 pub extern "C" fn Photino_SetTrayIcon(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     tooltip: *const c_char,
     icon_file: *const c_char,
     menu: *const c_char,
     callback: Option<TrayCallback>,
 ) -> u8 {
+    let _scope = host::scope(instance);
+
     u8::from(host::set_tray_icon(
         &string(tooltip),
         &string(icon_file),
@@ -585,7 +695,9 @@ pub extern "C" fn Photino_SetTrayIcon(
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_RemoveTrayIcon(_instance: *mut c_void) {
+pub extern "C" fn Photino_RemoveTrayIcon(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
     host::remove_tray_icon();
 }
 
@@ -593,11 +705,13 @@ pub extern "C" fn Photino_RemoveTrayIcon(_instance: *mut c_void) {
 /// platform accepted it.
 #[no_mangle]
 pub extern "C" fn Photino_RegisterHotkey(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     id: c_int,
     combination: *const c_char,
     callback: Option<HotkeyCallback>,
 ) -> u8 {
+    let _scope = host::scope(instance);
+
     match callback {
         Some(callback) => u8::from(host::register_hotkey(id, &string(combination), callback)),
         None => 0,
@@ -605,14 +719,16 @@ pub extern "C" fn Photino_RegisterHotkey(
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_UnregisterHotkey(_instance: *mut c_void, id: c_int) {
+pub extern "C" fn Photino_UnregisterHotkey(instance: *mut c_void, id: c_int) {
+    let _scope = host::scope(instance);
+
     host::unregister_hotkey(id);
 }
 
 /// Writes a shell link. Returns 1 when it was written; the platforms without `.lnk` return 0.
 #[no_mangle]
 pub extern "C" fn Photino_CreateShortcut(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     link: *const c_char,
     target: *const c_char,
     arguments: *const c_char,
@@ -622,6 +738,8 @@ pub extern "C" fn Photino_CreateShortcut(
     icon: *const c_char,
     icon_index: c_int,
 ) -> u8 {
+    let _scope = host::scope(instance);
+
     u8::from(host::create_shortcut(
         &string(link),
         &string(target),
@@ -637,9 +755,11 @@ pub extern "C" fn Photino_CreateShortcut(
 /// The executable a shell link starts, or null when it cannot be read.
 #[no_mangle]
 pub extern "C" fn Photino_GetShortcutTarget(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     link: *const c_char,
 ) -> *mut c_char {
+    let _scope = host::scope(instance);
+
     match host::shortcut_target(&string(link)) {
         Some(target) => to_c(target),
         None => ptr::null_mut(),
@@ -649,9 +769,11 @@ pub extern "C" fn Photino_GetShortcutTarget(
 /// The AppUserModelID a shell link carries, or null when it carries none.
 #[no_mangle]
 pub extern "C" fn Photino_GetShortcutAppId(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     link: *const c_char,
 ) -> *mut c_char {
+    let _scope = host::scope(instance);
+
     match host::shortcut_app_id(&string(link)) {
         Some(app_id) => to_c(app_id),
         None => ptr::null_mut(),
@@ -659,12 +781,16 @@ pub extern "C" fn Photino_GetShortcutAppId(
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetNotificationsEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetNotificationsEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.notifications), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetGrantBrowserPermissions(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetGrantBrowserPermissions(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(
         setting(|settings| settings.grant_browser_permissions),
         enabled,
@@ -672,43 +798,57 @@ pub extern "C" fn Photino_GetGrantBrowserPermissions(_instance: *mut c_void, ena
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetMediaAutoplayEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetMediaAutoplayEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.media_autoplay), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetFileSystemAccessEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetFileSystemAccessEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.file_system_access), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetWebSecurityEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetWebSecurityEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.web_security), enabled);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_GetJavascriptClipboardAccessEnabled(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     enabled: *mut u8,
 ) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.javascript_clipboard), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetMediaStreamEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetMediaStreamEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.media_stream), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetSmoothScrollingEnabled(_instance: *mut c_void, enabled: *mut u8) {
+pub extern "C" fn Photino_GetSmoothScrollingEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
     flag(setting(|settings| settings.smooth_scrolling), enabled);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_GetIgnoreCertificateErrorsEnabled(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     enabled: *mut u8,
 ) {
+    let _scope = host::scope(instance);
+
     flag(
         setting(|settings| settings.ignore_certificate_errors),
         enabled,
@@ -716,7 +856,9 @@ pub extern "C" fn Photino_GetIgnoreCertificateErrorsEnabled(
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_GetUserAgent(_instance: *mut c_void) -> *mut c_char {
+pub extern "C" fn Photino_GetUserAgent(instance: *mut c_void) -> *mut c_char {
+    let _scope = host::scope(instance);
+
     to_c(
         settings()
             .map(|settings| settings.user_agent)
@@ -731,7 +873,9 @@ pub extern "C" fn Photino_GetUserAgent(_instance: *mut c_void) -> *mut c_char {
     note = "a scheme must be registered before the window is created; the constructor's list is the only place that works"
 )]
 #[no_mangle]
-pub extern "C" fn Photino_AddCustomSchemeName(_instance: *mut c_void, _scheme: *const c_char) {}
+pub extern "C" fn Photino_AddCustomSchemeName(instance: *mut c_void, _scheme: *const c_char) {
+    let _scope = host::scope(instance);
+}
 
 /// Sets the process-wide handler for every custom scheme. Photino.NET calls this before the window
 /// is created, which is the only moment a scheme can still be registered on Windows.
@@ -744,76 +888,94 @@ pub extern "C" fn Photino_SetResourceHandler(handler: Option<ResourceRequestCall
 
 #[no_mangle]
 pub extern "C" fn Photino_SetClosingCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<ClosingCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_closing_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetFocusInCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<VoidCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_focus_in_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetFocusOutCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<VoidCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_focus_out_callback(callback);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMovedCallback(_instance: *mut c_void, callback: Option<SizeCallback>) {
+pub extern "C" fn Photino_SetMovedCallback(instance: *mut c_void, callback: Option<SizeCallback>) {
+    let _scope = host::scope(instance);
+
     host::set_moved_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetResizedCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<SizeCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_resized_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetMaximizedCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<VoidCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_maximized_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetRestoredCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<VoidCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_restored_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetMinimizedCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<VoidCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_minimized_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetWebMessageReceivedCallback(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     callback: Option<MessageCallback>,
 ) {
+    let _scope = host::scope(instance);
+
     host::set_web_message_callback(callback);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowOpenFile(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     title: *const c_char,
     default_path: *const c_char,
     multi_select: u8,
@@ -821,6 +983,8 @@ pub extern "C" fn Photino_ShowOpenFile(
     filter_count: c_int,
     result_count: *mut c_int,
 ) -> *mut *mut c_char {
+    let _scope = host::scope(instance);
+
     let filters = filter_list(filters, filter_count);
     let paths = host::show_open_file(
         &string(title),
@@ -833,24 +997,28 @@ pub extern "C" fn Photino_ShowOpenFile(
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowOpenFolder(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     title: *const c_char,
     default_path: *const c_char,
     multi_select: u8,
     result_count: *mut c_int,
 ) -> *mut *mut c_char {
+    let _scope = host::scope(instance);
+
     let paths = host::show_open_folder(&string(title), &string(default_path), multi_select != 0);
     to_c_array(paths, result_count)
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowSaveFile(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     title: *const c_char,
     default_path: *const c_char,
     filters: *mut *const c_char,
     filter_count: c_int,
 ) -> *mut c_char {
+    let _scope = host::scope(instance);
+
     let filters = filter_list(filters, filter_count);
 
     match host::show_save_file(&string(title), &string(default_path), &filters) {
@@ -861,12 +1029,14 @@ pub extern "C" fn Photino_ShowSaveFile(
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowMessage(
-    _instance: *mut c_void,
+    instance: *mut c_void,
     title: *const c_char,
     text: *const c_char,
     buttons: c_int,
     icon: c_int,
 ) -> c_int {
+    let _scope = host::scope(instance);
+
     host::show_message(&string(title), &string(text), buttons, icon)
 }
 
