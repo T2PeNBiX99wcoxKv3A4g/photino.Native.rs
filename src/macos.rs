@@ -25,6 +25,7 @@ use objc2_web_kit::{
 
 use crate::*;
 
+#[derive(Clone, Copy)]
 struct Callbacks {
     closing: Option<ClosingCallback>,
     focus_in: Option<VoidCallback>,
@@ -66,24 +67,25 @@ fn webview() -> Option<Retained<WKWebView>> {
 }
 
 fn closing_allowed() -> bool {
-    if let Ok(guard) = CALLBACKS.lock() {
-        if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.closing) {
-            // The managed side returns 1 to keep the window open and 0 to let it close.
-            return callback() == 0;
-        }
+    match callbacks().and_then(|callbacks| callbacks.closing) {
+        // The managed side returns 1 to keep the window open and 0 to let it close.
+        Some(callback) => callback() == 0,
+        None => true,
     }
-
-    true
 }
 
 fn on_web_message(message: &str) {
-    if let Ok(guard) = CALLBACKS.lock() {
-        if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.web_message) {
-            if let Ok(text) = std::ffi::CString::new(message) {
-                callback(text.as_ptr());
-            }
+    if let Some(callback) = callbacks().and_then(|callbacks| callbacks.web_message) {
+        if let Ok(text) = std::ffi::CString::new(message) {
+            callback(text.as_ptr());
         }
     }
+}
+
+/// A snapshot of the callbacks the managed side handed over; the lock is released before any of
+/// them runs, so a handler that registers another one cannot deadlock.
+fn callbacks() -> Option<Callbacks> {
+    CALLBACKS.lock().ok().and_then(|guard| *guard)
 }
 
 fn escape(value: &str) -> String {
@@ -380,12 +382,8 @@ define_class!(
 
             let size = window.contentRectForFrameRect(window.frame()).size;
 
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(callbacks) = guard.as_ref() {
-                    if let Some(callback) = callbacks.resized {
-                        callback(size.width as c_int, size.height as c_int);
-                    }
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.resized) {
+                callback(size.width as c_int, size.height as c_int);
             }
 
             // AppKit has no "maximize", only zoom, so a change in that state is what the maximized
@@ -399,29 +397,23 @@ define_class!(
                     |callbacks| callbacks.restored
                 };
 
-                if let Ok(guard) = CALLBACKS.lock() {
-                    if let Some(Some(callback)) = guard.as_ref().map(name) {
-                        callback();
-                    }
+                if let Some(callback) = callbacks().and_then(|callbacks| name(&callbacks)) {
+                    callback();
                 }
             }
         }
 
         #[unsafe(method(windowDidMiniaturize:))]
         fn did_miniaturize(&self, _notification: &NSNotification) {
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.minimized) {
-                    callback();
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.minimized) {
+                callback();
             }
         }
 
         #[unsafe(method(windowDidDeminiaturize:))]
         fn did_deminiaturize(&self, _notification: &NSNotification) {
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.restored) {
-                    callback();
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.restored) {
+                callback();
             }
         }
 
@@ -436,28 +428,22 @@ define_class!(
 
             let (x, y) = window_position(&window);
 
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.moved) {
-                    callback(x, y);
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.moved) {
+                callback(x, y);
             }
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn did_become_key(&self, _notification: &NSNotification) {
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.focus_in) {
-                    callback();
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.focus_in) {
+                callback();
             }
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _notification: &NSNotification) {
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|callbacks| callbacks.focus_out) {
-                    callback();
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.focus_out) {
+                callback();
             }
         }
 
@@ -498,7 +484,10 @@ fn screen_height(mtm: MainThreadMarker) -> f64 {
 
 fn window_position(window: &NSWindow) -> (c_int, c_int) {
     let frame = window.frame();
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return (0, 0);
+    };
     let top = screen_height(mtm) - frame.origin.y - frame.size.height;
     (frame.origin.x as c_int, top as c_int)
 }
@@ -875,7 +864,9 @@ pub fn set_position(x: c_int, y: c_int) {
         return;
     };
 
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let frame = window.frame();
     let top = screen_height(mtm) - frame.size.height;
 
@@ -1010,7 +1001,9 @@ pub fn focus() {
         return;
     };
 
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let app = NSApplication::sharedApplication(mtm);
 
     #[allow(deprecated)]
@@ -1147,7 +1140,9 @@ pub fn start_dragging() {
         return;
     };
 
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
 
     if let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() {
         window.performWindowDragWithEvent(&event);
@@ -1278,7 +1273,9 @@ pub fn center() {
 }
 
 pub fn monitors(callback: MonitorsCallback) {
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let screen_height = screen_height(mtm);
 
     let screens = NSScreen::screens(mtm);

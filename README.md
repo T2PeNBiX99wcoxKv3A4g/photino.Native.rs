@@ -60,13 +60,18 @@ src/macos.rs               the window, WKWebView, window calls
 `Photino_Invoke` blocks until the main loop ran the work, which is what keeps the managed delegate
 alive for the duration of the call; a call from the main thread runs it directly.
 
-Two details of the ABI are easy to get wrong, and both cost time once already:
+Three details of the ABI are easy to get wrong, and each cost time once already:
 
 - Managed arguments are UTF-8 on every platform (`StringMarshalling.Utf8`, and `CharSet.Ansi` is
   UTF-8 on .NET too), but strings returned to the managed side and the callback parameters are
   UTF-16 on Windows (`CharSet.Auto`) and UTF-8 elsewhere.
 - No lock may be held while calling into the native window, because a move or a resize sends a
-  message back into the window procedure on the same thread.
+  message back into the window procedure on the same thread. The callbacks are copied out of their
+  slot before they run for the same reason: a handler may register another one.
+- `WebResourceResponse` is this project's own extension to the ABI (stock Photino has no resource
+  handler). Every pointer in it — the record, the two strings and the body — is allocated by the
+  managed side with `Marshal.AllocCoTaskMem`, so the native side frees it with `CoTaskMemFree` on
+  Windows and `free` on Linux and macOS. Changing either side's allocator corrupts the heap.
 
 ## Build
 

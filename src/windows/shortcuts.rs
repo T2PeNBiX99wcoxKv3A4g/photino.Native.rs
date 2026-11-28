@@ -24,6 +24,7 @@ pub(super) const PKEY_APP_USER_MODEL_ID: windows::Win32::Foundation::PROPERTYKEY
 
 /// Writes a shell link at `link` pointing at `target`, with the arguments, working directory,
 /// description, icon and AppUserModelID it should carry. An empty icon file means the target's own.
+#[allow(clippy::too_many_arguments)]
 pub fn create(
     link: &str,
     target: &str,

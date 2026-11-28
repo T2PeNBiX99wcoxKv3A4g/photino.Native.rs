@@ -39,12 +39,20 @@ pub struct Window {
 
 /// The window and its WebView2 objects. Every WebView2 call is made on the thread that owns the
 /// window, so sharing them between threads is safe as long as that holds.
+/// The window and its WebView2 objects.
+///
+/// SAFETY: every access goes through `CURRENT`, and the calls that follow either touch only plain
+/// data (title, size, flags) or are made on the thread that owns the window — the managed layer
+/// marshals through `Photino_Invoke`, and `webview()`/`controller()` refuse to hand out an object
+/// anywhere else. Sharing is what the command surface needs (a worker thread asks for a size, the
+/// message loop answers), not permission to call WebView2 from anywhere.
 struct Shared(Window);
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 static CURRENT: Mutex<Option<Shared>> = Mutex::new(None);
 
+#[derive(Clone, Copy)]
 struct Callbacks {
     closing: Option<ClosingCallback>,
     focus_in: Option<VoidCallback>,
@@ -87,37 +95,57 @@ fn hwnd() -> Option<HWND> {
     with(|window| window.hwnd)
 }
 
+/// Whether the calling thread is the one that created the window. WebView2 refuses to be called
+/// from anywhere else, and the managed layer marshals through `Photino_Invoke`, so a call from a
+/// different thread is a bug in the caller: report it and do nothing rather than corrupt the
+/// browser.
+fn on_window_thread() -> bool {
+    with(|window| {
+        // SAFETY: only reads the thread that owns the handle.
+        unsafe { GetWindowThreadProcessId(window.hwnd, None) == GetCurrentThreadId() }
+    })
+    .unwrap_or(false)
+}
+
 fn webview() -> Option<ICoreWebView2> {
+    if !on_window_thread() {
+        trace("webview: called off the window thread");
+        return None;
+    }
+
     with(|window| window.webview.clone()).flatten()
 }
 
 fn controller() -> Option<ICoreWebView2Controller> {
+    if !on_window_thread() {
+        trace("controller: called off the window thread");
+        return None;
+    }
+
     with(|window| window.controller.clone()).flatten()
 }
 
+/// A snapshot of the callbacks the managed side handed over. Copying them out releases the lock
+/// before anything is called, so a handler that registers another callback (or triggers a resize)
+/// cannot deadlock against the slot it is being called from.
+fn callbacks() -> Option<Callbacks> {
+    CALLBACKS.lock().ok().and_then(|guard| *guard)
+}
+
 /// Runs the callbacks the managed side handed over, if any were stored for this kind.
-fn call(name: fn(&Callbacks) -> Option<usize>) {
-    if let Ok(guard) = CALLBACKS.lock() {
-        if let Some(callbacks) = guard.as_ref() {
-            if let Some(pointer) = name(callbacks) {
-                // SAFETY: the pointer was stored from a live managed delegate for the process.
-                unsafe { std::mem::transmute::<usize, VoidCallback>(pointer)() };
-            }
-        }
+fn call(name: fn(&Callbacks) -> Option<VoidCallback>) {
+    if let Some(callback) = callbacks().and_then(|callbacks| name(&callbacks)) {
+        // SAFETY: the pointer was stored from a live managed delegate for the process.
+        callback();
     }
 }
 
 fn closing_allowed() -> bool {
-    if let Ok(guard) = CALLBACKS.lock() {
-        if let Some(callbacks) = guard.as_ref() {
-            if let Some(callback) = callbacks.closing {
-                // The managed side returns 1 to keep the window open and 0 to let it close.
-                return callback() == 0;
-            }
-        }
+    match callbacks().and_then(|callbacks| callbacks.closing) {
+        // The managed side returns 1 to keep the window open and 0 to let it close.
+        Some(callback) => callback() == 0,
+        None => true,
     }
-
-    true
 }
 
 fn on_web_message(message: &str) {
@@ -129,14 +157,11 @@ fn on_web_message(message: &str) {
         mark("first web message");
     }
 
-    if let Ok(guard) = CALLBACKS.lock() {
-        if let Some(callbacks) = guard.as_ref() {
-            if let Some(callback) = callbacks.web_message {
-                // The managed delegate reads this as UTF-16, which is what CharSet.Auto means here.
-                let units: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-                callback(units.as_ptr() as *const c_char);
-            }
-        }
+    if let Some(callback) = callbacks().and_then(|callbacks| callbacks.web_message) {
+        // The managed delegate reads this as UTF-16, which is what CharSet.Auto means here.
+        let units: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+
+        callback(units.as_ptr() as *const c_char);
     }
 }
 
@@ -170,10 +195,8 @@ unsafe extern "system" fn wnd_proc(
                 let _ = controller.SetBounds(rect);
             }
 
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|c| c.resized) {
-                    callback(rect.right - rect.left, rect.bottom - rect.top);
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.resized) {
+                callback(rect.right - rect.left, rect.bottom - rect.top);
             }
 
             // Every ordinary resize arrives as SIZE_RESTORED too, so a restore is only announced
@@ -185,26 +208,25 @@ unsafe extern "system" fn wnd_proc(
             let was_minimized = WAS_MINIMIZED.swap(minimized, Ordering::Relaxed);
 
             if maximized && !was_maximized {
-                call(|callbacks| callbacks.maximized.map(|callback| callback as usize));
+                call(|callbacks| callbacks.maximized);
             }
 
             if minimized && !was_minimized {
-                call(|callbacks| callbacks.minimized.map(|callback| callback as usize));
+                call(|callbacks| callbacks.minimized);
             }
 
             if (was_maximized || was_minimized) && !maximized && !minimized {
-                call(|callbacks| callbacks.restored.map(|callback| callback as usize));
+                call(|callbacks| callbacks.restored);
             }
 
             LRESULT(0)
         }
         WM_MOVE => {
-            if let Ok(guard) = CALLBACKS.lock() {
-                if let Some(Some(callback)) = guard.as_ref().map(|c| c.moved) {
-                    let mut rect = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut rect);
-                    callback(rect.left, rect.top);
-                }
+            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.moved) {
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+
+                callback(rect.left, rect.top);
             }
             LRESULT(0)
         }
@@ -239,11 +261,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETFOCUS => {
-            call(|callbacks| callbacks.focus_in.map(|callback| callback as usize));
+            call(|callbacks| callbacks.focus_in);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            call(|callbacks| callbacks.focus_out.map(|callback| callback as usize));
+            call(|callbacks| callbacks.focus_out);
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGED => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -368,6 +390,10 @@ struct WebViewConfig {
 /// The environment for a user data folder. A second window in the same process reuses it instead
 /// of starting another browser process.
 struct EnvironmentSlot(Option<(String, ICoreWebView2Environment)>);
+
+// SAFETY: the environment is created on the window thread and only ever read there (create() and
+// the waiting slot are both driven by the message loop); the mutex is what keeps the handle itself
+// from being touched by two threads at once.
 unsafe impl Send for EnvironmentSlot {}
 unsafe impl Sync for EnvironmentSlot {}
 
@@ -376,6 +402,9 @@ static ENVIRONMENT: Mutex<EnvironmentSlot> = Mutex::new(EnvironmentSlot(None));
 /// The window waiting for the environment. The environment can finish before or after the window
 /// exists, so both orders have to work.
 struct WaitingSlot(Option<(HWND, WebViewConfig)>);
+
+// SAFETY: plain data (a window handle, the startup values) moved between the message loop and the
+// environment callback; nothing in it is dereferenced off the window thread.
 unsafe impl Send for WaitingSlot {}
 unsafe impl Sync for WaitingSlot {}
 
@@ -384,8 +413,6 @@ static WAITING: Mutex<WaitingSlot> = Mutex::new(WaitingSlot(None));
 /// The handler the constructor carried, for callers that have not switched to
 /// `Photino_SetResourceHandler`.
 struct LegacySlot(Option<ResourceCallback>);
-unsafe impl Send for LegacySlot {}
-unsafe impl Sync for LegacySlot {}
 
 static LEGACY_HANDLER: Mutex<LegacySlot> = Mutex::new(LegacySlot(None));
 
@@ -497,18 +524,23 @@ fn auto_string(value: *const c_char) -> String {
         return String::new();
     }
 
-    let units = value as *const u16;
+    // SAFETY: the managed side NUL-terminates the string, and it stays alive for this call.
+    unsafe { PWSTR(value as *mut u16).to_string() }.unwrap_or_default()
+}
 
-    // SAFETY: the managed side NUL-terminates the string.
-    unsafe {
-        let mut length = 0usize;
-
-        while *units.add(length) != 0 {
-            length += 1;
-        }
-
-        String::from_utf16_lossy(std::slice::from_raw_parts(units, length))
+/// A string WebView2 allocated, which belongs to the caller and has to be freed here.
+fn take_string(value: PWSTR) -> String {
+    if value.is_null() {
+        return String::new();
     }
+
+    // SAFETY: WebView2 allocated the string and keeps it until this call frees it.
+    let text = unsafe { value.to_string() }.unwrap_or_default();
+
+    // SAFETY: WebView2 hands these out with CoTaskMemAlloc, so this is the matching free.
+    unsafe { CoTaskMemFree(Some(value.0 as *const c_void)) };
+
+    text
 }
 
 /// Turns the record managed code returned into a WebView2 response and frees its memory.
@@ -619,14 +651,14 @@ fn serve_resource(
 
         let mut uri_raw = PWSTR::null();
         let uri = if request.Uri(&mut uri_raw).is_ok() {
-            uri_raw.to_string().unwrap_or_default()
+            take_string(uri_raw)
         } else {
             String::new()
         };
 
         let mut method_raw = PWSTR::null();
         let method = if request.Method(&mut method_raw).is_ok() {
-            method_raw.to_string().unwrap_or_default()
+            take_string(method_raw)
         } else {
             String::new()
         };
@@ -643,9 +675,9 @@ fn serve_resource(
                     let mut value = PWSTR::null();
 
                     if iterator.GetCurrentHeader(&mut name, &mut value).is_ok() {
-                        header_text.push_str(&name.to_string().unwrap_or_default());
+                        header_text.push_str(&take_string(name));
                         header_text.push_str(": ");
-                        header_text.push_str(&value.to_string().unwrap_or_default());
+                        header_text.push_str(&take_string(value));
                         header_text.push_str("\\r\\n");
                     }
 
@@ -833,8 +865,7 @@ fn create_controller(
                         if let Some(args) = args {
                             let mut raw = PWSTR::null();
                             if args.TryGetWebMessageAsString(&mut raw).is_ok() {
-                                let text = raw.to_string().unwrap_or_default();
-                                on_web_message(&text);
+                                on_web_message(&take_string(raw));
                             }
                         }
                         Ok(())
@@ -1760,6 +1791,7 @@ pub fn show_notification_ex(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_shortcut(
     link: &str,
     target: &str,

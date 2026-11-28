@@ -6,7 +6,8 @@ use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use windows::core::{Interface, HSTRING, IInspectable};
+use windows::core::{IInspectable, Interface, HSTRING};
+use windows::ApplicationModel::Activation::ToastNotificationActivatedEventArgs;
 use windows::Foundation::TypedEventHandler;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -14,7 +15,6 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::ApplicationModel::Activation::ToastNotificationActivatedEventArgs;
 use windows::UI::Notifications::IToastActivatedEventArgs;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
@@ -139,83 +139,79 @@ pub(super) fn show_toast(app_id: &str, notification: &Notification) -> bool {
     let xml = toast_xml(notification);
 
     // The WinRT calls are safe wrappers; the thread's COM apartment was prepared above.
-    #[allow(unused_unsafe)]
-    unsafe {
-        let Ok(document) = windows::Data::Xml::Dom::XmlDocument::new() else {
-            trace("toast: could not create the document");
-            return false;
-        };
+    let Ok(document) = windows::Data::Xml::Dom::XmlDocument::new() else {
+        trace("toast: could not create the document");
+        return false;
+    };
 
-        if let Err(error) = document.LoadXml(&HSTRING::from(xml.as_str())) {
-            trace(&format!("toast: invalid xml ({error:?})"));
-            return false;
+    if let Err(error) = document.LoadXml(&HSTRING::from(xml.as_str())) {
+        trace(&format!("toast: invalid xml ({error:?})"));
+        return false;
+    }
+
+    let Ok(toast) = ToastNotification::CreateToastNotification(&document) else {
+        trace("toast: could not create the notification");
+        return false;
+    };
+
+    let handler = match notification.callback {
+        Some(callback) => {
+            let handler =
+                TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
+                    let argument = activation_argument(args.as_ref());
+
+                    trace(&format!(
+                        "toast: activated class={:?} argument={argument:?}",
+                        args.as_ref()
+                            .and_then(|args| args.GetRuntimeClassName().ok())
+                            .map(|name| name.to_string())
+                            .unwrap_or_default()
+                    ));
+
+                    invoke(callback, &argument);
+
+                    Ok(())
+                });
+
+            match toast.Activated(&handler) {
+                Ok(_) => Some(handler),
+                Err(error) => {
+                    trace(&format!("toast: could not listen for a click ({error:?})"));
+                    None
+                }
+            }
         }
+        None => None,
+    };
 
-        let Ok(toast) = ToastNotification::CreateToastNotification(&document) else {
-            trace("toast: could not create the notification");
-            return false;
-        };
+    let id = HSTRING::from(app_id);
 
-        let handler = match notification.callback {
-            Some(callback) => {
-                let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(
-                    move |_, args| {
-                        let argument = activation_argument(args.as_ref());
-
-                        trace(&format!(
-                            "toast: activated class={:?} argument={argument:?}",
-                            args.as_ref()
-                                .and_then(|args| args.GetRuntimeClassName().ok())
-                                .map(|name| name.to_string())
-                                .unwrap_or_default()
-                        ));
-
-                        invoke(callback, &argument);
-
-                        Ok(())
-                    },
-                );
-
-                match toast.Activated(&handler) {
-                    Ok(_) => Some(handler),
-                    Err(error) => {
-                        trace(&format!("toast: could not listen for a click ({error:?})"));
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-
-        let id = HSTRING::from(app_id);
-
-        match ToastNotificationManager::CreateToastNotifierWithId(&id) {
-            Ok(notifier) => {
-                if let Err(error) = notifier.Show(&toast) {
-                    trace(&format!("toast: Show failed ({error:?})"));
-                    return false;
-                }
-            }
-            Err(error) => {
-                trace(&format!("toast: no notifier for {app_id:?} ({error:?})"));
+    match ToastNotificationManager::CreateToastNotifierWithId(&id) {
+        Ok(notifier) => {
+            if let Err(error) = notifier.Show(&toast) {
+                trace(&format!("toast: Show failed ({error:?})"));
                 return false;
             }
         }
+        Err(error) => {
+            trace(&format!("toast: no notifier for {app_id:?} ({error:?})"));
+            return false;
+        }
+    }
 
-        // Held so the click can still arrive; the oldest goes once the list is long.
-        if let Ok(mut live) = LIVE.lock() {
-            if live.len() >= LIVE_LIMIT {
-                live.remove(0);
-            }
-
-            live.push(Live {
-                notification: toast,
-                handler,
-            });
+    // Held so the click can still arrive; the oldest goes once the list is long.
+    if let Ok(mut live) = LIVE.lock() {
+        if live.len() >= LIVE_LIMIT {
+            live.remove(0);
         }
 
-        true
+        live.push(Live {
+            notification: toast,
+            handler,
+        });
     }
+
+    true
 }
 
 /// The action a click carries. Windows 10 hands the object over as a

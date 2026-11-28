@@ -239,6 +239,10 @@ mod platform {
         CURRENT.with(|slot| slot.borrow().as_ref().map(work))
     }
 
+    fn with_mut<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
+        CURRENT.with(|slot| slot.borrow_mut().as_mut().map(work))
+    }
+
     fn callbacks() -> Callbacks {
         CALLBACKS.with(|slot| *slot.borrow())
     }
@@ -548,13 +552,10 @@ mod platform {
     }
 
     pub fn set_title(title: &str) {
-        with(|window| {
-            window.window.set_title(title);
-            // The managed side asks for it back later.
-            unsafe {
-                *window.title.as_ptr().cast_mut().cast::<u8>() = b'\0';
-            }
-        });
+        // The GTK call first, then the copy the managed side reads back: no borrow is held across
+        // either, and the stored string keeps its own length.
+        with(|window| window.window.set_title(title));
+        with_mut(|window| window.title = title.to_string());
     }
 
     pub fn get_title() -> String {
