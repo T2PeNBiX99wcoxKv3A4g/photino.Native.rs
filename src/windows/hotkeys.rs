@@ -50,7 +50,10 @@ pub(super) fn apply_pending() {
 
 pub fn register(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
     let Some(hwnd) = hwnd() else {
+        // Registering the same id twice before the window exists must leave one entry, not two:
+        // apply_pending registers them in order and the last one is what the id should end up with.
         if let Ok(mut slot) = PENDING.lock() {
+            slot.retain(|(pending, _, _)| *pending != id);
             slot.push((id, combination.to_string(), callback));
         }
 
@@ -89,6 +92,12 @@ pub fn register(id: i32, combination: &str, callback: HotkeyCallback) -> bool {
 
 pub fn unregister(id: i32) {
     let Some(hwnd) = hwnd() else {
+        // Nothing is registered yet, but a registration may be waiting for the window; dropping it
+        // here is what makes "apply, then stop" before the window exists leave nothing behind.
+        if let Ok(mut slot) = PENDING.lock() {
+            slot.retain(|(pending, _, _)| *pending != id);
+        }
+
         return;
     };
 
