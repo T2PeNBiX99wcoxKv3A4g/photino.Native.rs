@@ -14,13 +14,25 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-config="${2:-$root/build-and-copy.config.json}"
+config="$root/build-and-copy.config.json"
 debug=false
 
-if [[ "${1:-}" == "--debug" ]]; then
-    debug=true
-    config="${2:-$root/build-and-copy.config.json}"
-fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --debug)
+            debug=true
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            config="$1"
+            shift
+            ;;
+    esac
+done
 
 if [[ ! -f "$config" ]]; then
     echo "Config not found: $config. Copy build-and-copy.config.example.json to build-and-copy.config.json and edit it." >&2
