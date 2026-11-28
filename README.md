@@ -63,6 +63,22 @@ cp target/release/libphotino_native.dylib Photino.Native.dylib
 
 The result replaces the `Photino.Native` library that `Photino.NET` loads.
 
+## Startup
+
+On Windows the browser process is started before the window is created and the window is shown
+only after the controller has been asked for, so the three overlap instead of queueing.
+
+Measured on this machine (picker window, `PHOTINO_TRACE=1` writes the timings to
+`%TEMP%\photino-rs.log`, the log is silent otherwise):
+
+| Mark | Before | Now |
+|---|---|---|
+| controller ready | 380-440 ms | 335-350 ms |
+| first message from the page | 940-1070 ms | 860-930 ms |
+
+Almost all of what is left is WebView2 starting its browser process (~300 ms) and the page
+loading and running (~500 ms); both are outside this library.
+
 ## Licence
 
 Apache-2.0. See `LICENSE` and `NOTICE`; the ABI and parts of the behaviour come from
