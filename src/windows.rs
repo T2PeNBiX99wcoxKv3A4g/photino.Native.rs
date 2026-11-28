@@ -58,7 +58,11 @@ struct Callbacks {
 }
 
 static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
-static INVOKE_DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+/// One waiter per posted invoke. Several threads can be waiting at once, so a single slot would
+/// let one caller's completion wake another caller while its own work is still queued.
+static INVOKE_WAITERS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::sync::mpsc::Sender<()>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static INVOKE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const WM_INVOKE: u32 = WM_USER + 2;
 const WM_SEND_MESSAGE: u32 = WM_USER + 3;
 
@@ -181,8 +185,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 action();
             }
 
-            if let Ok(mut slot) = INVOKE_DONE.lock() {
-                if let Some(done) = slot.take() {
+            let id = lparam.0 as u64;
+
+            if let Ok(mut waiters) = INVOKE_WAITERS.lock() {
+                if let Some(done) = waiters.remove(&id) {
                     let _ = done.send(());
                 }
             }
@@ -1011,15 +1017,16 @@ pub fn invoke(action: Action) {
     }
 
     let (sender, receiver) = std::sync::mpsc::channel();
+    let id = INVOKE_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    if let Ok(mut slot) = INVOKE_DONE.lock() {
-        *slot = Some(sender);
+    if let Ok(mut waiters) = INVOKE_WAITERS.lock() {
+        waiters.insert(id, sender);
     }
 
     // On the window's own thread the work is simply done; from another thread it is posted and
     // waited for, which is also what keeps the caller's delegate alive while it runs.
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_INVOKE, WPARAM(action as usize), LPARAM(id as isize));
     }
 
     let _ = receiver.recv();
@@ -1428,19 +1435,10 @@ pub fn monitors(callback: MonitorsCallback) {
     }
 }
 
-pub fn register_schemes(names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {
-    // Windows registers schemes when the environment is created, which is inside create(). A name
-    // that only arrives here is too late, and WebView2 cannot add one to a live environment.
-    let late: Vec<String> = names
-        .iter()
-        .filter(|name| !name.is_null())
-        .filter_map(|name| text(*name))
-        .map(|name| name.to_lowercase())
-        .collect();
-
-    if !late.is_empty() {
-        trace(&format!("schemes registered after the window existed are ignored: {:?}", late));
-    }
+pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {
+    // Windows registers every scheme when the environment is created, which create() does from the
+    // same list in the constructor. WebView2 cannot add a scheme to a live environment, so a name
+    // that only arrives here cannot be honoured.
 }
 
 /// The GUIDs are the ones shobjidl.h declares; the windows crate does not export them.

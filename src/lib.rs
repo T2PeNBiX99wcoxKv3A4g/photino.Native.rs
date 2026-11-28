@@ -189,7 +189,7 @@ mod platform {
     use super::*;
     use gtk::prelude::*;
     use javascriptcore::ValueExt;
-    use webkit2gtk::{SettingsExt, URISchemeRequestExt, UserContentManagerExt, WebContextExt, WebViewExt};
+    use webkit2gtk::{SettingsExt, UserContentManagerExt, WebContextExt, WebViewExt};
 
     pub struct Window {
         pub window: gtk::Window,
@@ -886,51 +886,106 @@ mod platform {
     }
 
     /// Registers the caller's schemes with WebKit, answering through the same managed callback.
+    /// Serves every registered scheme: requests come from the page, answers come from managed code.
     pub fn register_schemes(names: &[*const c_char; 16], handler: Option<ResourceCallback>) {
+        use gtk::prelude::*;
+        use webkit2gtk::{URISchemeRequestExt, URISchemeResponse, URISchemeResponseExt};
+
         let context = webkit2gtk::WebContext::default().expect("default web context");
 
         for name in names.iter().filter(|name| !name.is_null()) {
             let scheme = text(*name).unwrap_or_default();
 
             context.register_uri_scheme(&scheme, move |request| {
-                let Some(callback) = handler else {
+                let Some(legacy) = handler else {
                     return;
                 };
 
                 let uri = request.uri().unwrap_or_default();
-                let Ok(uri_c) = CString::new(uri.as_bytes()) else {
-                    return;
+                let method = request.http_method().map(|method| method.to_string()).unwrap_or_else(|| "GET".into());
+
+                // A body is only there for methods that carry one; reading the whole stream is what
+                // the ABI expects, and it is small for the calls an interface makes.
+                let body: Vec<u8> = match request.http_body() {
+                    Some(stream) => {
+                        let mut buffer = Vec::new();
+                        let mut chunk = [0u8; 8192];
+
+                        loop {
+                            let read = stream.read(&mut chunk, None::<&gtk::gio::Cancellable>).unwrap_or(0);
+
+                            if read <= 0 {
+                                break;
+                            }
+
+                            buffer.extend_from_slice(&chunk[..read as usize]);
+                        }
+
+                        buffer
+                    }
+                    None => Vec::new(),
                 };
 
-                // The scheme API here carries no request headers and no status; the response is a
-                // body and a content type.
-                let answer = callback(uri_c.as_ptr(), ptr::null());
+                let uri_c = CString::new(uri.as_bytes()).unwrap_or_default();
+                let method_c = CString::new(method.as_bytes()).unwrap_or_default();
+
+                // SAFETY: the managed side reads every one of these during the call only.
+                let answer = unsafe {
+                    match resource_handler() {
+                        Some(rich) => rich(
+                            uri_c.as_ptr(),
+                            method_c.as_ptr(),
+                            ptr::null(),
+                            body.as_ptr(),
+                            body.len(),
+                        ),
+                        None => legacy(uri_c.as_ptr(), ptr::null()),
+                    }
+                };
 
                 if answer.is_null() {
                     return;
                 }
 
                 // SAFETY: the managed side hands over a record it allocated for us to read once.
-                let answer = unsafe { &*answer };
+                let (status, content_type, body_bytes) = unsafe {
+                    let record = &*answer;
 
-                let body = if answer.body.is_null() || answer.body_length <= 0 {
-                    &[][..]
-                } else {
-                    // SAFETY: body points to body_length bytes owned by the caller until we return.
-                    unsafe { std::slice::from_raw_parts(answer.body.cast::<u8>(), answer.body_length as usize) }
+                    let body_bytes: Vec<u8> = if record.body.is_null() || record.body_length <= 0 {
+                        Vec::new()
+                    } else {
+                        // SAFETY: body points to body_length bytes owned by the caller until we free it.
+                        std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+                    };
+
+                    let content_type = if record.content_type.is_null() {
+                        "application/octet-stream".to_string()
+                    } else {
+                        CStr::from_ptr(record.content_type).to_string_lossy().into_owned()
+                    };
+
+                    (record.status_code, content_type, body_bytes)
                 };
 
-                let stream = gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(body));
-                let content_type = if answer.content_type.is_null() {
-                    "application/octet-stream".to_string()
-                } else {
-                    // SAFETY: the managed side NUL-terminates the string it hands us.
-                    unsafe { CStr::from_ptr(answer.content_type) }
-                        .to_string_lossy()
-                        .into_owned()
-                };
+                // The managed side allocated these with CoTaskMem, which is malloc here.
+                unsafe {
+                    let record = &*answer;
+                    libc::free(record.content_type as *mut c_void);
+                    libc::free(record.headers as *mut c_void);
+                    libc::free(record.body as *mut c_void);
+                    libc::free(answer as *mut c_void);
+                }
 
-                request.finish(&stream, body.len() as i64, Some(&content_type));
+                let stream = gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&body_bytes));
+                let response = URISchemeResponse::new(&stream, body_bytes.len() as i64);
+
+                response.set_content_type(&content_type);
+
+                if status > 0 {
+                    response.set_status(status as u32, None);
+                }
+
+                request.finish_with_response(&response);
             });
         }
     }
