@@ -1,8 +1,7 @@
 // macOS backend: an NSWindow and a WKWebView behind the same ABI as the other platforms.
 
 use std::cell::RefCell;
-use std::ffi::{c_int, c_void};
-use std::sync::mpsc::{channel, Sender};
+use std::ffi::c_int;
 use std::sync::Mutex;
 
 use objc2::rc::Retained;
@@ -26,10 +25,6 @@ use objc2_web_kit::{
 
 use crate::*;
 
-extern "C" {
-    fn dispatch_get_main_queue() -> *mut c_void;
-    fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
-}
 
 struct Callbacks {
     closing: Option<ClosingCallback>,
@@ -453,20 +448,14 @@ pub fn send_web_message(message: &str) {
     }
 
     let script = dispatch(message);
-    let context: Box<String> = Box::new(script);
 
-    // SAFETY: the queue copies nothing; the box is handed over and freed by the trampoline.
-    unsafe { dispatch_async_f(dispatch_get_main_queue(), Box::into_raw(context).cast(), run_script) };
-}
-
-extern "C" fn run_script(context: *mut c_void) {
-    // SAFETY: the context came from Box::into_raw in send_web_message.
-    let script = *unsafe { Box::from_raw(context as *mut String) };
-
-    if let Some(webview) = webview() {
-        // SAFETY: this runs on the main thread, where the web view lives.
-        unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
-    }
+    // The main queue drains on the application's run loop, which is where the web view lives.
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if let Some(webview) = webview() {
+            // SAFETY: this runs on the main thread.
+            unsafe { webview.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+        }
+    });
 }
 
 pub fn execute_script(script: &str) -> bool {
@@ -486,21 +475,9 @@ pub fn invoke(action: Action) {
         return;
     }
 
-    let (sender, receiver) = channel();
-    let context: Box<(Action, Sender<()>)> = Box::new((action, sender));
-
-    // SAFETY: the box is handed to the main queue, which runs the trampoline below.
-    unsafe { dispatch_async_f(dispatch_get_main_queue(), Box::into_raw(context).cast(), run_action) };
-
-    let _ = receiver.recv();
-}
-
-extern "C" fn run_action(context: *mut c_void) {
-    // SAFETY: the context came from Box::into_raw in invoke.
-    let (action, done) = *unsafe { Box::from_raw(context as *mut (Action, Sender<()>)) };
-
-    action();
-    let _ = done.send(());
+    // Running the work on the main queue and waiting for it is what keeps the managed delegate
+    // alive for the length of the call.
+    dispatch2::DispatchQueue::main().exec_sync(move || action());
 }
 
 pub fn set_title(title: &str) {
