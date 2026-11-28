@@ -110,6 +110,14 @@ fn closing_allowed() -> bool {
 }
 
 fn on_web_message(message: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FIRST: AtomicBool = AtomicBool::new(true);
+
+    if FIRST.swap(false, Ordering::Relaxed) {
+        mark("first web message");
+    }
+
     if let Ok(guard) = CALLBACKS.lock() {
         if let Some(callbacks) = guard.as_ref() {
             if let Some(callback) = callbacks.web_message {
@@ -222,9 +230,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
 }
 
 /// The start of a message, cut on a character boundary so a multibyte character cannot split it.
-/// Writes one line to the log next to the temporary files; the window has no console.
+/// Writes one line to the log next to the temporary files; the window has no console. Set
+/// `PHOTINO_TRACE` to get the log while debugging.
 fn trace(message: &str) {
     use std::io::Write;
+    use std::sync::OnceLock;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+
+    if !*ENABLED.get_or_init(|| std::env::var_os("PHOTINO_TRACE").is_some()) {
+        return;
+    }
 
     let path = std::env::temp_dir().join("photino-rs.log");
 
@@ -233,17 +249,87 @@ fn trace(message: &str) {
     }
 }
 
-/// Puts the page's shim in place and answers the managed side over WebView2's channel.
-fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
-    let title = text(params.title).unwrap_or_default();
-    let start_url = text(params.start_url);
-    let start_string = text(params.start_string);
-    let zoom = params.zoom;
-    let dev_tools = params.dev_tools_enabled != 0;
-    let user_data = text(params.temporary_files_path).unwrap_or_default();
-    let context_menu = params.context_menu_enabled != 0;
-    let transparent = params.transparent != 0;
+fn mark(label: &str) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
 
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+
+    trace(&format!(
+        "[{:>5} ms since create, {:>5} ms since launch] {}",
+        start.elapsed().as_millis(),
+        millis_since_launch(),
+        label
+    ));
+}
+
+/// Milliseconds since this process was created, so the managed side's work shows up too.
+pub fn millis_since_launch() -> u128 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        use windows::Win32::Foundation::FILETIME;
+
+        // SAFETY: both calls only read this process's times.
+        unsafe {
+            let mut created = FILETIME::default();
+            let mut exited = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+
+            if GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user).is_ok() {
+                let start = ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) as i64;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos() as i64)
+                    .unwrap_or(0);
+
+                // FILETIME counts 100 ns ticks from 1601; unix time counts from 1970.
+                let offset = 116_444_736_000_000_000i64;
+                let elapsed = (now / 100 - (start - offset)).max(0);
+
+                return (elapsed / 10_000) as u128;
+            }
+        }
+    }
+
+    0
+}
+
+/// What the controller needs from the constructor's parameters, owned so the window can be built
+/// before the browser is ready.
+struct WebViewConfig {
+    title: String,
+    start_url: Option<String>,
+    start_string: Option<String>,
+    zoom: c_int,
+    dev_tools: bool,
+    context_menu: bool,
+    transparent: bool,
+}
+
+/// The environment for a user data folder. A second window in the same process reuses it instead
+/// of starting another browser process.
+struct EnvironmentSlot(Option<(String, ICoreWebView2Environment)>);
+unsafe impl Send for EnvironmentSlot {}
+unsafe impl Sync for EnvironmentSlot {}
+
+static ENVIRONMENT: Mutex<EnvironmentSlot> = Mutex::new(EnvironmentSlot(None));
+
+/// The window waiting for the environment. The environment can finish before or after the window
+/// exists, so both orders have to work.
+struct WaitingSlot(Option<(HWND, WebViewConfig)>);
+unsafe impl Send for WaitingSlot {}
+unsafe impl Sync for WaitingSlot {}
+
+static WAITING: Mutex<WaitingSlot> = Mutex::new(WaitingSlot(None));
+
+/// Starts the browser process. Called before the window is created, so that work overlaps with it.
+fn request_environment(folder: String, arguments: Option<String>) {
+    mark("environment requested");
+
+    let requested = folder.clone();
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, environment| {
         if let Err(error) = &result {
             trace(&format!("environment failed: {:?}", error));
@@ -251,107 +337,39 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
 
         result?;
 
+        mark("environment ready");
         let Some(environment) = environment else {
             trace("environment missing");
             return Ok(());
         };
 
-        let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
-            if let Err(error) = &result {
-                trace(&format!("controller failed: {:?}", error));
-            }
+        if let Ok(mut slot) = ENVIRONMENT.lock() {
+            slot.0 = Some((requested.clone(), environment.clone()));
+        }
 
-            result?;
+        let waiting = WAITING.lock().ok().and_then(|mut slot| slot.0.take());
 
-            let Some(controller) = controller else {
-                trace("controller missing");
-                return Ok(());
-            };
-
-            // SAFETY: both objects are live for the length of this callback.
-            unsafe {
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-                let _ = controller.SetBounds(client);
-                let _ = controller.SetIsVisible(true);
-
-                let webview = controller.CoreWebView2()?;
-
-                if let Ok(settings) = webview.Settings() {
-                    let _ = settings.SetAreDevToolsEnabled(dev_tools);
-                    let _ = settings.SetAreDefaultScriptDialogsEnabled(true);
-                    let _ = settings.SetIsScriptEnabled(true);
-                    let _ = settings.SetIsWebMessageEnabled(true);
-                    let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
-                }
-
-                if transparent {
-                    if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
-                        let _ = controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                            A: 0,
-                            R: 0,
-                            G: 0,
-                            B: 0,
-                        });
-                    }
-                }
-
-                if zoom > 0 {
-                    if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
-                        let _ = controller3.SetZoomFactor(zoom as f64 / 100.0);
-                    }
-                }
-
-                let bridge = HSTRING::from(
-                    "window.external = {\
-                        sendMessage: function(message) { window.chrome.webview.postMessage(message); },\
-                        receiveMessage: function(callback) { window.chrome.webview.addEventListener('message', function(e) { callback(e.data); }); }\
-                     };",
-                );
-                let _ = webview.AddScriptToExecuteOnDocumentCreated(&bridge, None);
-
-                let mut token = Default::default();
-                let message_handler = webview2_com::WebMessageReceivedEventHandler::create(Box::new(|_sender, args| {
-                    if let Some(args) = args {
-                        let mut raw = PWSTR::null();
-                        if args.TryGetWebMessageAsString(&mut raw).is_ok() {
-                            let text = raw.to_string().unwrap_or_default();
-                            on_web_message(&text);
-                        }
-                    }
-                    Ok(())
-                }));
-                let _ = webview.add_WebMessageReceived(&message_handler, &mut token);
-
-                if let Some(url) = start_url.as_deref() {
-                    let _ = webview.Navigate(&HSTRING::from(url));
-                } else if let Some(html) = start_string.as_deref() {
-                    let _ = webview.NavigateToString(&HSTRING::from(html));
-                }
-
-
-                with_mut(|window| {
-                    window.webview = Some(webview);
-                    window.controller = Some(controller);
-                    window.title = title;
-                });
-            }
-
-            Ok(())
-        }));
-
-        // SAFETY: the controller is created on this thread, which owns the window.
-        unsafe {
-            let _ = environment.CreateCoreWebView2Controller(hwnd, &controller_handler);
+        if let Some((hwnd, config)) = waiting {
+            create_controller(&environment, hwnd, config);
         }
 
         Ok(())
     }));
 
-    // SAFETY: creating the environment is the entry point for everything above.
+    // SAFETY: this is the entry point for everything above.
     unsafe {
-        let folder = HSTRING::from(user_data.as_str());
-        let result = CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, None, &handler);
+        let folder = HSTRING::from(folder.as_str());
+
+        let options = arguments
+            .filter(|arguments| !arguments.is_empty())
+            .map(|arguments| {
+                let options = webview2_com::CoreWebView2EnvironmentOptions::default();
+                options.set_additional_browser_arguments(arguments);
+
+                Into::<ICoreWebView2EnvironmentOptions>::into(options)
+            });
+
+        let result = CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, options.as_ref(), &handler);
 
         if let Err(error) = result {
             trace(&format!("CreateCoreWebView2EnvironmentWithOptions failed: {:?}", error));
@@ -359,7 +377,139 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
     }
 }
 
+/// Puts the page's shim in place and answers the managed side over WebView2's channel.
+fn create_controller(environment: &ICoreWebView2Environment, hwnd: HWND, config: WebViewConfig) {
+    let WebViewConfig {
+        title,
+        start_url,
+        start_string,
+        zoom,
+        dev_tools,
+        context_menu,
+        transparent,
+    } = config;
+
+    let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+        if let Err(error) = &result {
+            trace(&format!("controller failed: {:?}", error));
+        }
+
+        result?;
+
+        mark("controller ready, navigated");
+        let Some(controller) = controller else {
+            trace("controller missing");
+            return Ok(());
+        };
+
+        // SAFETY: both objects are live for the length of this callback.
+        unsafe {
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let _ = controller.SetBounds(client);
+            let _ = controller.SetIsVisible(true);
+
+            let webview = controller.CoreWebView2()?;
+
+            if let Ok(settings) = webview.Settings() {
+                let _ = settings.SetAreDevToolsEnabled(dev_tools);
+                let _ = settings.SetAreDefaultScriptDialogsEnabled(true);
+                let _ = settings.SetIsScriptEnabled(true);
+                let _ = settings.SetIsWebMessageEnabled(true);
+                let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
+            }
+
+            if transparent {
+                if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
+                    let _ = controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                        A: 0,
+                        R: 0,
+                        G: 0,
+                        B: 0,
+                    });
+                }
+            }
+
+            if zoom > 0 {
+                if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
+                    let _ = controller3.SetZoomFactor(zoom as f64 / 100.0);
+                }
+            }
+
+            let bridge = HSTRING::from(
+                "window.external = {\
+                    sendMessage: function(message) { window.chrome.webview.postMessage(message); },\
+                    receiveMessage: function(callback) { window.chrome.webview.addEventListener('message', function(e) { callback(e.data); }); }\
+                 };",
+            );
+            let _ = webview.AddScriptToExecuteOnDocumentCreated(&bridge, None);
+
+            let mut token = Default::default();
+            let message_handler = webview2_com::WebMessageReceivedEventHandler::create(Box::new(|_sender, args| {
+                if let Some(args) = args {
+                    let mut raw = PWSTR::null();
+                    if args.TryGetWebMessageAsString(&mut raw).is_ok() {
+                        let text = raw.to_string().unwrap_or_default();
+                        on_web_message(&text);
+                    }
+                }
+                Ok(())
+            }));
+            let _ = webview.add_WebMessageReceived(&message_handler, &mut token);
+
+            if let Some(url) = start_url.as_deref() {
+                let _ = webview.Navigate(&HSTRING::from(url));
+            } else if let Some(html) = start_string.as_deref() {
+                let _ = webview.NavigateToString(&HSTRING::from(html));
+            }
+
+            with_mut(|window| {
+                window.webview = Some(webview);
+                window.controller = Some(controller);
+                window.title = title;
+            });
+        }
+
+        Ok(())
+    }));
+
+    // SAFETY: the controller is created on this thread, which owns the window.
+    unsafe {
+        let _ = environment.CreateCoreWebView2Controller(hwnd, &controller_handler);
+    }
+}
+
+/// Hands the window over: straight to a ready environment, or to whichever one arrives next.
+fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
+    let folder = text(params.temporary_files_path).unwrap_or_default();
+
+    let config = WebViewConfig {
+        title: text(params.title).unwrap_or_default(),
+        start_url: text(params.start_url),
+        start_string: text(params.start_string),
+        zoom: params.zoom,
+        dev_tools: params.dev_tools_enabled != 0,
+        context_menu: params.context_menu_enabled != 0,
+        transparent: params.transparent != 0,
+    };
+
+    let environment = ENVIRONMENT.lock().ok().and_then(|slot| {
+        slot.0
+            .as_ref()
+            .filter(|(known, _)| *known == folder)
+            .map(|(_, environment)| environment.clone())
+    });
+
+    if let Some(environment) = environment {
+        create_controller(&environment, hwnd, config);
+    } else if let Ok(mut slot) = WAITING.lock() {
+        slot.0 = Some((hwnd, config));
+    }
+}
+
 pub fn create(params: &PhotinoInitParams) -> bool {
+    mark("create: entry");
+
     // SAFETY: the caller runs this on the thread that will pump the message loop.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -391,6 +541,15 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         };
 
         RegisterClassExW(&definition);
+        mark("create: class registered");
+
+        // The browser process takes the longest, so it is started before the window is built and
+        // its startup overlaps with the window's. The controller is attached once both are ready.
+        request_environment(
+            text(params.temporary_files_path).unwrap_or_default(),
+            text(params.browser_control_init_parameters),
+        );
+        mark("create: environment requested");
 
         let title = text(params.title).unwrap_or_else(|| "Photino".into());
         let width = if params.use_os_default_size != 0 { 800 } else { params.width.max(1) };
@@ -423,6 +582,7 @@ pub fn create(params: &PhotinoInitParams) -> bool {
             None,
         );
 
+        mark("window created");
         let Ok(hwnd) = hwnd else {
             trace("create: CreateWindowExW failed");
             return false;
@@ -442,7 +602,13 @@ pub fn create(params: &PhotinoInitParams) -> bool {
 
         if params.center_on_initialize != 0 {
             center();
+            mark("create: centered");
         }
+
+        // The controller is asked for before the window is shown, so the browser's startup and the
+        // window's first paint overlap instead of queueing.
+        attach_webview(params, hwnd);
+        mark("create: attached");
 
         if params.maximized != 0 {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
@@ -453,8 +619,7 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
-
-        attach_webview(params, hwnd);
+        mark("create: shown");
     }
 
     true
