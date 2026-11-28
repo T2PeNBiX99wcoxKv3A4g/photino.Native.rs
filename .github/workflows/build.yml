@@ -36,3 +36,24 @@ jobs:
         with:
           name: Photino.Native-linux-x64
           path: Photino.Native.so
+
+  windows:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Name the library the way Photino.NET loads it
+        run: Copy-Item target/release/photino_native.dll Photino.Native.dll
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Photino.Native-windows-x64
+          path: Photino.Native.dll

@@ -4,8 +4,11 @@
 //! A Rust implementation of the native half of Photino, behind the same C ABI the managed
 //! library already speaks. Linux first: the window and the page are GTK 3 and WebKitGTK 4.1.
 
+#[cfg(target_os = "linux")]
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr};
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::ptr;
 
 pub type ClosingCallback = extern "C" fn() -> u8;
@@ -96,6 +99,62 @@ fn text(value: *const c_char) -> Option<String> {
 
     // SAFETY: the managed side always passes a NUL-terminated UTF-8 string.
     Some(unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
+}
+
+/// Everything the constructor was told, for the getters the managed side may call later.
+#[derive(Clone, Default)]
+pub struct Settings {
+    pub user_agent: String,
+    pub transparent: bool,
+    pub context_menu: bool,
+    pub dev_tools: bool,
+    pub full_screen: bool,
+    pub grant_browser_permissions: bool,
+    pub media_autoplay: bool,
+    pub file_system_access: bool,
+    pub web_security: bool,
+    pub javascript_clipboard: bool,
+    pub media_stream: bool,
+    pub smooth_scrolling: bool,
+    pub ignore_certificate_errors: bool,
+    pub notifications: bool,
+}
+
+static SETTINGS: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
+
+pub fn store_settings(params: &PhotinoInitParams) {
+    let settings = Settings {
+        user_agent: text(params.user_agent).unwrap_or_default(),
+        transparent: params.transparent != 0,
+        context_menu: params.context_menu_enabled != 0,
+        dev_tools: params.dev_tools_enabled != 0,
+        full_screen: params.full_screen != 0,
+        grant_browser_permissions: params.grant_browser_permissions != 0,
+        media_autoplay: params.media_autoplay_enabled != 0,
+        file_system_access: params.file_system_access_enabled != 0,
+        web_security: params.web_security_enabled != 0,
+        javascript_clipboard: params.javascript_clipboard_access_enabled != 0,
+        media_stream: params.media_stream_enabled != 0,
+        smooth_scrolling: params.smooth_scrolling_enabled != 0,
+        ignore_certificate_errors: params.ignore_certificate_errors_enabled != 0,
+        notifications: params.notifications_enabled != 0,
+    };
+
+    if let Ok(mut slot) = SETTINGS.lock() {
+        *slot = Some(settings);
+    }
+}
+
+pub fn settings() -> Option<Settings> {
+    SETTINGS.lock().ok()?.clone()
+}
+
+pub fn update_settings(change: impl FnOnce(&mut Settings)) {
+    if let Ok(mut slot) = SETTINGS.lock() {
+        if let Some(settings) = slot.as_mut() {
+            change(settings);
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -573,6 +632,18 @@ mod platform {
         });
     }
 
+    pub fn set_context_menu(_enabled: bool) {
+        // WebKitGTK has no per-view switch for its context menu; the managed side rarely asks.
+    }
+
+    pub fn set_dev_tools(enabled: bool) {
+        with(|window| {
+            if let Some(settings) = webkit2gtk::WebViewExt::settings(&window.view) {
+                settings.set_enable_developer_extras(enabled);
+            }
+        });
+    }
+
     /// One "Name|*.ext;*.ext" entry, as the managed side builds them, becomes a GTK filter.
     fn add_filter(dialog: &gtk::FileChooserDialog, spec: &str) {
         let (name, patterns) = match spec.split_once('|') {
@@ -693,12 +764,14 @@ mod platform {
                 dialog.add_button("_Ignore", gtk::ResponseType::Other(1));
             }
 
-            answer = match dialog.run() {
-                gtk::ResponseType::Accept => 1,
-                gtk::ResponseType::Yes => 2,
-                gtk::ResponseType::No => 3,
-                gtk::ResponseType::Reject => 4,
-                gtk::ResponseType::Other(1) => 6,
+            answer = match (buttons, dialog.run()) {
+                (5, gtk::ResponseType::Reject) => 3,
+                (5, gtk::ResponseType::Accept) => 4,
+                (5, gtk::ResponseType::Other(_)) => 5,
+                (4, gtk::ResponseType::Accept) => 4,
+                (_, gtk::ResponseType::Accept) => 0,
+                (_, gtk::ResponseType::Yes) => 1,
+                (_, gtk::ResponseType::No) => 2,
                 _ => -1,
             };
 
@@ -718,6 +791,27 @@ mod platform {
                 .summary(&title)
                 .body(&body)
                 .show();
+        });
+    }
+
+    /// Moves the window to the middle of the monitor it is on.
+    pub fn center() {
+        with(|window| {
+            let Some(display) = gtk::prelude::GtkWindowExt::screen(&window.window).map(|screen| screen.display()) else {
+                return;
+            };
+
+            let Some(monitor) = display.primary_monitor() else {
+                return;
+            };
+
+            let area = monitor.workarea();
+            let (width, height) = window.window.size();
+
+            window.window.move_(
+                area.x() + (area.width() - width) / 2,
+                area.y() + (area.height() - height) / 2,
+            );
         });
     }
 

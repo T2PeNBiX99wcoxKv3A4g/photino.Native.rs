@@ -23,6 +23,7 @@ mod unsupported {
     pub fn navigate_to_url(_url: &str) {}
     pub fn navigate_to_string(_content: &str) {}
     pub fn send_web_message(_message: &str) {}
+    pub fn center() {}
     pub fn execute_script(_script: &str) -> bool {
         false
     }
@@ -71,6 +72,8 @@ mod unsupported {
     }
     pub fn set_icon_file(_path: &str) {}
     pub fn set_transparent(_transparent: bool) {}
+    pub fn set_context_menu(_enabled: bool) {}
+    pub fn set_dev_tools(_enabled: bool) {}
     pub fn start_dragging() {}
     pub fn monitors(_callback: MonitorsCallback) {}
     pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {}
@@ -97,33 +100,15 @@ mod unsupported {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use unsupported as host;
 
-/// A string arriving from the managed side. Windows hands these over as UTF-16 (CharSet.Auto),
-/// everything else as UTF-8.
-#[cfg(windows)]
-fn string(value: *const c_char) -> String {
-    if value.is_null() {
-        return String::new();
-    }
-
-    let units = value as *const u16;
-    let mut length = 0usize;
-
-    // SAFETY: the managed side always passes a NUL-terminated UTF-16 string.
-    unsafe {
-        while *units.add(length) != 0 {
-            length += 1;
-        }
-
-        String::from_utf16_lossy(std::slice::from_raw_parts(units, length))
-    }
-}
-
-#[cfg(not(windows))]
+/// A string arriving from the managed side. Photino.NET marshals every argument as UTF-8
+/// (`StringMarshalling.Utf8`, and `CharSet.Ansi` is UTF-8 on .NET too), on every platform.
 fn string(value: *const c_char) -> String {
     text(value).unwrap_or_default()
 }
 
-/// A string handed back to the managed side, in the same encoding it reads with.
+/// A string handed back to the managed side. Returned pointers are read with
+/// `Marshal.PtrToStringAuto`, and the callbacks are `CharSet.Auto`, so Windows wants UTF-16 and
+/// the other platforms UTF-8.
 #[cfg(windows)]
 fn to_c(value: String) -> *mut c_char {
     let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
@@ -157,6 +142,8 @@ pub extern "C" fn Photino_ctor(params: *mut PhotinoInitParams) -> *mut c_void {
 
     // SAFETY: the managed side passes the struct it marshalled for this call.
     let params = unsafe { &*params };
+
+    store_settings(params);
 
     if !host::create(params) {
         return ptr::null_mut();
@@ -198,7 +185,9 @@ pub extern "C" fn Photino_WaitForExit(_instance: *mut c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_Center(_instance: *mut c_void) {}
+pub extern "C" fn Photino_Center(_instance: *mut c_void) {
+    host::center();
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_ClearBrowserAutoFill(_instance: *mut c_void) {}
@@ -352,41 +341,40 @@ pub extern "C" fn Photino_SetFullScreen(_instance: *mut c_void, full_screen: u8)
 
 #[no_mangle]
 pub extern "C" fn Photino_GetFullScreen(_instance: *mut c_void, full_screen: *mut u8) {
-    if !full_screen.is_null() {
-        unsafe { *full_screen = 0 };
-    }
+    flag(setting(|settings| settings.full_screen), full_screen);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_SetTransparentEnabled(_instance: *mut c_void, enabled: u8) {
+    update_settings(|settings| settings.transparent = enabled != 0);
     host::set_transparent(enabled != 0);
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_GetTransparentEnabled(_instance: *mut c_void, enabled: *mut u8) {
-    if !enabled.is_null() {
-        unsafe { *enabled = 0 };
-    }
+    flag(setting(|settings| settings.transparent), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetContextMenuEnabled(_instance: *mut c_void, _enabled: u8) {}
+pub extern "C" fn Photino_SetContextMenuEnabled(_instance: *mut c_void, enabled: u8) {
+    update_settings(|settings| settings.context_menu = enabled != 0);
+    host::set_context_menu(enabled != 0);
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_GetContextMenuEnabled(_instance: *mut c_void, enabled: *mut u8) {
-    if !enabled.is_null() {
-        unsafe { *enabled = 1 };
-    }
+    flag(setting(|settings| settings.context_menu), enabled);
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetDevToolsEnabled(_instance: *mut c_void, _enabled: u8) {}
+pub extern "C" fn Photino_SetDevToolsEnabled(_instance: *mut c_void, enabled: u8) {
+    update_settings(|settings| settings.dev_tools = enabled != 0);
+    host::set_dev_tools(enabled != 0);
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_GetDevToolsEnabled(_instance: *mut c_void, enabled: *mut u8) {
-    if !enabled.is_null() {
-        unsafe { *enabled = 1 };
-    }
+    flag(setting(|settings| settings.dev_tools), enabled);
 }
 
 #[no_mangle]
@@ -433,9 +421,52 @@ pub extern "C" fn Photino_ShowNotification(_instance: *mut c_void, title: *const
 
 #[no_mangle]
 pub extern "C" fn Photino_GetNotificationsEnabled(_instance: *mut c_void, enabled: *mut u8) {
-    if !enabled.is_null() {
-        unsafe { *enabled = 0 };
-    }
+    flag(setting(|settings| settings.notifications), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetGrantBrowserPermissions(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.grant_browser_permissions), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetMediaAutoplayEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.media_autoplay), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetFileSystemAccessEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.file_system_access), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetWebSecurityEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.web_security), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetJavascriptClipboardAccessEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.javascript_clipboard), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetMediaStreamEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.media_stream), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetSmoothScrollingEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.smooth_scrolling), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetIgnoreCertificateErrorsEnabled(_instance: *mut c_void, enabled: *mut u8) {
+    flag(setting(|settings| settings.ignore_certificate_errors), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetUserAgent(_instance: *mut c_void) -> *mut c_char {
+    to_c(settings().map(|settings| settings.user_agent).unwrap_or_default())
 }
 
 #[no_mangle]
@@ -522,9 +553,19 @@ pub extern "C" fn Photino_ShowMessage(
     host::show_message(&string(title), &string(text), buttons, icon)
 }
 
+/// Reads one of the stored flags and writes it where the managed side asked for it.
+fn setting(read: fn(&Settings) -> bool) -> bool {
+    settings().map(|settings| read(&settings)).unwrap_or(false)
+}
+
+fn flag(value: bool, out: *mut u8) {
+    if !out.is_null() {
+        unsafe { *out = u8::from(value) };
+    }
+}
+
 /// The filter strings the managed side builds, borrowed for the length of the call.
-fn filter_list(filters: *mut *const c_char, count: c_int) -> Vec<*const c_char> {
-    if filters.is_null() || count <= 0 {
+fn filter_list(filters: *mut *const c_char, count: c_int) -> Vec<*const c_char> {    if filters.is_null() || count <= 0 {
         return Vec::new();
     }
 
