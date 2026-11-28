@@ -15,6 +15,7 @@ wired, but has only been built by CI, never run.
 | Area | Linux | Windows | macOS |
 |---|---|---|---|
 | Window, title, size, position, resizable, topmost, min/max | done | done | done |
+| Native window handle for the managed side | done | done | n/a |
 | WebView, navigation, scripts, web messages | done | done | done |
 | Window icons, zoom, dpi, monitors, dragging, centring | done | done | partial |
 | Native dialogs (open/save/folder/message) | done | done | done |
