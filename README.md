@@ -154,14 +154,21 @@ keeps machine-specific paths out of the script:
 ```
 
 Copy `build-and-copy.config.example.json` to `build-and-copy.config.json` and edit it; the local
-file is ignored by git, the example is committed. Each target gets the library for this operating
-system under the name `Photino.NET` loads (`Photino.Native.dll`, `.so` or `.dylib`). A target whose
-copy already has the same bytes is skipped, so this can run on every build.
+file is ignored by git, the example is committed. Every target gets every platform's library that can
+be found, under the name `Photino.NET` loads: the build just made here for this host, otherwise a
+cross build under `target/<triple>/`, otherwise the copy another target already carries. That last
+source is how a library built on its own platform, or downloaded from CI, reaches the other
+checkouts: put `Photino.Native.so` or `.dylib` into one target's `Libs` once and the script
+distributes it. A target whose copy already has the same bytes is skipped, so this can run on every
+build.
 
 ```
 pwsh ./build-and-copy.ps1                 # release
 pwsh ./build-and-copy.ps1 -Debug          # debug profile
+pwsh ./build-and-copy.ps1 -SkipBuild      # copy what target/ already holds
+pwsh ./build-and-copy.ps1 -WhatIf         # say what would be copied
 ./build-and-copy.sh                       # the same on Linux and macOS
+./build-and-copy.sh --skip-build --dry-run
 ```
 
 ## Startup
