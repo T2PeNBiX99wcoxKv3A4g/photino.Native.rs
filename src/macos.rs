@@ -668,6 +668,11 @@ pub fn get_zoom() -> c_int {
     ZOOM.with(|slot| slot.get())
 }
 
+pub fn handle() -> *mut c_void {
+    // NSView handles are not part of the ABI; the managed side only asks on Windows and Linux.
+    std::ptr::null_mut()
+}
+
 pub fn screen_dpi() -> u32 {
     window().map(|window| (window.backingScaleFactor() * 96.0) as u32).unwrap_or(96)
 }

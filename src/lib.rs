@@ -586,6 +586,16 @@ mod platform {
         with(|window| (webkit2gtk::WebViewExt::zoom_level(&window.view) * 100.0) as c_int).unwrap_or(100)
     }
 
+    pub fn handle() -> *mut c_void {
+        use glib::translate::ToGlibPtr;
+
+        with(|window| {
+            let pointer = ToGlibPtr::<*mut gtk::ffi::GtkWindow>::to_glib_none(&window.window);
+            pointer.0 as *mut c_void
+        })
+        .unwrap_or(ptr::null_mut())
+    }
+
     pub fn screen_dpi() -> u32 {
         with(|window| {
             gtk::prelude::GtkWindowExt::screen(&window.window)

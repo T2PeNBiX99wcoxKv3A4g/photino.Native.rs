@@ -195,6 +195,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             call(|callbacks| callbacks.focus_out.map(|callback| callback as usize));
             LRESULT(0)
         }
+        WM_WINDOWPOSCHANGED => DefWindowProcW(hwnd, message, wparam, lparam),
         WM_GETMINMAXINFO => {
             // SAFETY: the system passes a MINMAXINFO for this message.
             let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
@@ -795,6 +796,10 @@ pub fn get_zoom() -> c_int {
     }
 
     100
+}
+
+pub fn handle() -> *mut c_void {
+    hwnd().map(|hwnd| hwnd.0).unwrap_or(std::ptr::null_mut())
 }
 
 pub fn screen_dpi() -> u32 {

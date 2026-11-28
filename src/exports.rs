@@ -170,7 +170,7 @@ pub extern "C" fn Photino_register_win32(_hinstance: *mut c_void) {}
 
 #[no_mangle]
 pub extern "C" fn Photino_getHwnd_win32(_instance: *mut c_void) -> *mut c_void {
-    ptr::null_mut()
+    host::handle()
 }
 
 #[no_mangle]
@@ -181,7 +181,7 @@ pub extern "C" fn Photino_register_mac() {}
 
 #[no_mangle]
 pub extern "C" fn Photino_getGtkWindow_linux(_instance: *mut c_void) -> *mut c_void {
-    ptr::null_mut()
+    host::handle()
 }
 
 #[no_mangle]
