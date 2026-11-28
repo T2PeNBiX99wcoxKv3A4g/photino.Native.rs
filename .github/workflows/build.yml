@@ -5,12 +5,19 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: GTK and WebKitGTK development files
         run: |
@@ -25,7 +32,7 @@ jobs:
       - name: Name the library the way Photino.NET loads it
         run: cp target/release/libphotino_native.so Photino.Native.so
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Photino.Native-linux-x64
           path: Photino.Native.so

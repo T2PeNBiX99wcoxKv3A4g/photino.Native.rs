@@ -71,6 +71,24 @@ mod unsupported {
     pub fn start_dragging() {}
     pub fn monitors(_callback: MonitorsCallback) {}
     pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {}
+    pub fn show_open_file(
+        _title: &str,
+        _default_path: &str,
+        _multi_select: bool,
+        _filters: &[*const c_char],
+    ) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn show_open_folder(_title: &str, _default_path: &str, _multi_select: bool) -> Vec<String> {
+        Vec::new()
+    }
+    pub fn show_save_file(_title: &str, _default_path: &str, _filters: &[*const c_char]) -> Option<String> {
+        None
+    }
+    pub fn show_message(_title: &str, _text: &str, _buttons: c_int, _icon: c_int) -> c_int {
+        -1
+    }
+    pub fn show_notification(_title: &str, _body: &str) {}
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -365,7 +383,9 @@ pub extern "C" fn Photino_StartDragging(_instance: *mut c_void) {
 pub extern "C" fn Photino_StartResizing(_instance: *mut c_void, _hit_test: c_int) {}
 
 #[no_mangle]
-pub extern "C" fn Photino_ShowNotification(_instance: *mut c_void, _title: *const c_char, _body: *const c_char) {}
+pub extern "C" fn Photino_ShowNotification(_instance: *mut c_void, title: *const c_char, body: *const c_char) {
+    host::show_notification(&string(title), &string(body));
+}
 
 #[no_mangle]
 pub extern "C" fn Photino_GetNotificationsEnabled(_instance: *mut c_void, enabled: *mut u8) {
@@ -407,53 +427,91 @@ pub extern "C" fn Photino_SetWebMessageReceivedCallback(_instance: *mut c_void, 
 #[no_mangle]
 pub extern "C" fn Photino_ShowOpenFile(
     _instance: *mut c_void,
-    _title: *const c_char,
-    _default_path: *const c_char,
-    _multi_select: u8,
-    _filters: *mut *const c_char,
-    _filter_count: c_int,
+    title: *const c_char,
+    default_path: *const c_char,
+    multi_select: u8,
+    filters: *mut *const c_char,
+    filter_count: c_int,
     result_count: *mut c_int,
 ) -> *mut *mut c_char {
-    if !result_count.is_null() {
-        unsafe { *result_count = 0 };
-    }
-
-    ptr::null_mut()
+    let filters = filter_list(filters, filter_count);
+    let paths = host::show_open_file(&string(title), &string(default_path), multi_select != 0, &filters);
+    to_c_array(paths, result_count)
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowOpenFolder(
     _instance: *mut c_void,
-    _title: *const c_char,
-    _default_path: *const c_char,
-    _multi_select: u8,
+    title: *const c_char,
+    default_path: *const c_char,
+    multi_select: u8,
     result_count: *mut c_int,
 ) -> *mut *mut c_char {
-    if !result_count.is_null() {
-        unsafe { *result_count = 0 };
-    }
-
-    ptr::null_mut()
+    let paths = host::show_open_folder(&string(title), &string(default_path), multi_select != 0);
+    to_c_array(paths, result_count)
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowSaveFile(
     _instance: *mut c_void,
-    _title: *const c_char,
-    _default_path: *const c_char,
-    _filters: *mut *const c_char,
-    _filter_count: c_int,
+    title: *const c_char,
+    default_path: *const c_char,
+    filters: *mut *const c_char,
+    filter_count: c_int,
 ) -> *mut c_char {
-    ptr::null_mut()
+    let filters = filter_list(filters, filter_count);
+
+    match host::show_save_file(&string(title), &string(default_path), &filters) {
+        Some(path) => to_c(path),
+        None => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn Photino_ShowMessage(
     _instance: *mut c_void,
-    _title: *const c_char,
-    _text: *const c_char,
-    _buttons: c_int,
-    _icon: c_int,
+    title: *const c_char,
+    text: *const c_char,
+    buttons: c_int,
+    icon: c_int,
 ) -> c_int {
-    0
+    host::show_message(&string(title), &string(text), buttons, icon)
+}
+
+/// The filter strings the managed side builds, borrowed for the length of the call.
+fn filter_list(filters: *mut *const c_char, count: c_int) -> Vec<*const c_char> {
+    if filters.is_null() || count <= 0 {
+        return Vec::new();
+    }
+
+    // SAFETY: the managed side passes an array of `count` NUL-terminated strings.
+    unsafe { std::slice::from_raw_parts(filters, count as usize).to_vec() }
+}
+
+/// A null-terminated array of paths, in the allocator the managed side reads and never frees.
+fn to_c_array(values: Vec<String>, result_count: *mut c_int) -> *mut *mut c_char {
+    let count = values.len();
+
+    if !result_count.is_null() {
+        unsafe { *result_count = count as c_int };
+    }
+
+    if count == 0 {
+        return ptr::null_mut();
+    }
+
+    let bytes = count * std::mem::size_of::<*mut c_char>();
+
+    // SAFETY: the array outlives the call; the managed side keeps the strings.
+    let array = unsafe { libc::malloc(bytes).cast::<*mut c_char>() };
+
+    if array.is_null() {
+        return ptr::null_mut();
+    }
+
+    for (index, value) in values.into_iter().enumerate() {
+        unsafe { *array.add(index) = to_c(value) };
+    }
+
+    array
 }

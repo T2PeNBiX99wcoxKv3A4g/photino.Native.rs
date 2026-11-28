@@ -254,6 +254,49 @@ mod platform {
             });
         }
 
+        let maximized = params.maximized_handler;
+        let restored = params.restored_handler;
+        let minimized = params.minimized_handler;
+
+        if maximized.is_some() || restored.is_some() || minimized.is_some() {
+            let was_maximized = std::cell::Cell::new(false);
+            let was_minimized = std::cell::Cell::new(false);
+
+            window.connect_window_state_event(move |_, event| {
+                use gtk::gdk::WindowState;
+
+                let state = event.new_window_state();
+                let now_maximized = state.contains(WindowState::MAXIMIZED);
+                let now_minimized = state.contains(WindowState::ICONIFIED);
+
+                if now_maximized != was_maximized.get() {
+                    was_maximized.set(now_maximized);
+
+                    if now_maximized {
+                        if let Some(callback) = maximized {
+                            callback();
+                        }
+                    } else if let Some(callback) = restored {
+                        callback();
+                    }
+                }
+
+                if now_minimized != was_minimized.get() {
+                    was_minimized.set(now_minimized);
+
+                    if now_minimized {
+                        if let Some(callback) = minimized {
+                            callback();
+                        }
+                    } else if let Some(callback) = restored {
+                        callback();
+                    }
+                }
+
+                glib::Propagation::Proceed
+            });
+        }
+
         if let Some(start_string) = text(params.start_string) {
             view.load_html(&start_string, None);
         } else if let Some(start_url) = text(params.start_url) {
@@ -523,6 +566,154 @@ mod platform {
             if let Some(gdk_window) = window.window.window() {
                 gdk_window.begin_move_drag(1, 0, 0, 0);
             }
+        });
+    }
+
+    /// One "Name|*.ext;*.ext" entry, as the managed side builds them, becomes a GTK filter.
+    fn add_filter(dialog: &gtk::FileChooserDialog, spec: &str) {
+        let (name, patterns) = match spec.split_once('|') {
+            Some((name, patterns)) => (name, patterns),
+            None => (spec, ""),
+        };
+
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some(if name.is_empty() { patterns } else { name }));
+
+        for pattern in patterns.split(';').filter(|pattern| !pattern.is_empty()) {
+            filter.add_pattern(pattern);
+        }
+
+        dialog.add_filter(filter);
+    }
+
+    fn chooser(
+        title: &str,
+        default_path: &str,
+        action: gtk::FileChooserAction,
+        accept: &str,
+        filters: &[*const c_char],
+        multi_select: bool,
+    ) -> Vec<String> {
+        let mut paths = Vec::new();
+
+        with(|window| {
+            let dialog = gtk::FileChooserDialog::new(Some(title), Some(&window.window), action);
+
+            dialog.add_buttons(&[
+                ("_Cancel", gtk::ResponseType::Cancel),
+                (accept, gtk::ResponseType::Accept),
+            ]);
+
+            dialog.set_select_multiple(multi_select);
+            dialog.set_modal(true);
+
+            if !default_path.is_empty() {
+                dialog.set_current_folder(default_path);
+            }
+
+            for spec in filters {
+                if let Some(spec) = text(*spec) {
+                    add_filter(&dialog, &spec);
+                }
+            }
+
+            if dialog.run() == gtk::ResponseType::Accept {
+                for name in dialog.filenames() {
+                    paths.push(name.to_string_lossy().into_owned());
+                }
+            }
+
+            dialog.close();
+        });
+
+        paths
+    }
+
+    pub fn show_open_file(
+        title: &str,
+        default_path: &str,
+        multi_select: bool,
+        filters: &[*const c_char],
+    ) -> Vec<String> {
+        chooser(title, default_path, gtk::FileChooserAction::Open, "_Open", filters, multi_select)
+    }
+
+    pub fn show_open_folder(title: &str, default_path: &str, multi_select: bool) -> Vec<String> {
+        chooser(title, default_path, gtk::FileChooserAction::SelectFolder, "_Select", &[], multi_select)
+    }
+
+    pub fn show_save_file(title: &str, default_path: &str, filters: &[*const c_char]) -> Option<String> {
+        chooser(title, default_path, gtk::FileChooserAction::Save, "_Save", filters, false)
+            .into_iter()
+            .next()
+    }
+
+    /// The values are the ones in the Photino header: Cancel is -1 and the rest count up from zero.
+    pub fn show_message(title: &str, text: &str, buttons: c_int, icon: c_int) -> c_int {
+        let message_type = match icon {
+            1 => gtk::MessageType::Warning,
+            2 => gtk::MessageType::Error,
+            3 => gtk::MessageType::Question,
+            _ => gtk::MessageType::Info,
+        };
+
+        let buttons_type = match buttons {
+            1 => gtk::ButtonsType::OkCancel,
+            2 => gtk::ButtonsType::YesNo,
+            3 => gtk::ButtonsType::None,
+            4 => gtk::ButtonsType::OkCancel,
+            5 => gtk::ButtonsType::None,
+            _ => gtk::ButtonsType::Ok,
+        };
+
+        let mut answer = -1;
+
+        with(|window| {
+            let dialog = gtk::MessageDialog::new(
+                Some(&window.window),
+                gtk::DialogFlags::MODAL,
+                message_type,
+                buttons_type,
+                text,
+            );
+
+            dialog.set_title(title);
+
+            if buttons == 3 {
+                dialog.add_button("_Yes", gtk::ResponseType::Yes);
+                dialog.add_button("_No", gtk::ResponseType::No);
+                dialog.add_button("_Cancel", gtk::ResponseType::Cancel);
+            } else if buttons == 5 {
+                dialog.add_button("_Abort", gtk::ResponseType::Reject);
+                dialog.add_button("_Retry", gtk::ResponseType::Accept);
+                dialog.add_button("_Ignore", gtk::ResponseType::Other(1));
+            }
+
+            answer = match dialog.run() {
+                gtk::ResponseType::Accept => 1,
+                gtk::ResponseType::Yes => 2,
+                gtk::ResponseType::No => 3,
+                gtk::ResponseType::Reject => 4,
+                gtk::ResponseType::Other(1) => 6,
+                _ => -1,
+            };
+
+            dialog.close();
+        });
+
+        answer
+    }
+
+    pub fn show_notification(title: &str, body: &str) {
+        let title = title.to_string();
+        let body = body.to_string();
+
+        // The call goes over D-Bus, which must not run on the GTK loop.
+        std::thread::spawn(move || {
+            let _ = notify_rust::Notification::new()
+                .summary(&title)
+                .body(&body)
+                .show();
         });
     }
 
