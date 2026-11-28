@@ -17,10 +17,10 @@ wired, but has only been built by CI, never run.
 | Window, title, size, position, resizable, topmost, min/max, full screen | done | done | done |
 | Native window handle for the managed side | done | done | n/a |
 | WebView, navigation, scripts, web messages | done | done | done |
-| Window icons, zoom, dpi, monitors, dragging, centring | done | done | done, no icons |
+| Window icons, zoom, dpi, monitors, dragging, centring | done | done | done, app icon |
 | Native dialogs (open/save/folder/message) | done | done | done |
 | Custom schemes, answered by managed code | done | done | done |
-| Notifications, and the click an action reports | done | done | shown, no click |
+| Notifications, and the click an action reports | done | done | done, bundled apps |
 | Maximized/minimized/restored callbacks | done | done | done |
 | Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
 | Clearing the browser's autofill data | n/a | done | n/a |
@@ -34,10 +34,15 @@ settings, so a page does not have to behave differently from the Windows build.
 
 Full screen is a real full-screen window on every platform: Windows swaps a borderless
 `WS_POPUP` over the monitor instead of only maximizing, and `FullScreen` reads the live state
-back, so leaving it works. macOS has no window icons (the application icon is used), and the zoom
-value is remembered rather than read back from the web view. AppKit has no "begin resize" call, so
-`StartResizing` on macOS follows the mouse itself while the button is held — the only part of the
-macOS backend written without a Mac to try it on.
+back, so leaving it works. macOS has no per-window icon, so `SetIconFile` replaces the application
+icon shown in the Dock and the application switcher, and the zoom value is remembered rather than
+read back from the web view. AppKit has no "begin resize" call, so `StartResizing` on macOS
+follows the mouse itself while the button is held — the only part of the macOS backend written
+without a Mac to try it on.
+
+`BrowserControlInitParameters` is applied on Linux (to WebKitGTK settings) and on macOS (to
+WKPreferences). Keys may be the WebKit property names, with or without the `set_` prefix and with
+underscores or dashes. On Windows it was already passed as the browser's extra arguments.
 
 `Win32SetWebView2Path` is honoured: the path is remembered and passed to
 `CreateCoreWebView2EnvironmentWithOptions`, which is what a fixed-version WebView2 deployment
@@ -46,8 +51,10 @@ needs.
 A notification can carry an action: `Photino_ShowNotificationEx` puts it in the toast, listens for
 the click and calls the managed side back with it, and on Linux it is the notification daemon's
 default action. Windows reports the click through `ToastNotification.Activated`, which needs the
-toast object to stay alive — a session keeps the newest 64 and drops the oldest. macOS shows the
-notification through `osascript`, which cannot report a click.
+toast object to stay alive — a session keeps the newest 64 and drops the oldest. macOS uses
+`UNUserNotificationCenter` for a bundled app, so its delegate receives the click and reports the
+action back; an unbundled binary has no bundle identifier to attribute a notification to, so it
+falls back to `osascript`, which shows it but cannot report a click.
 
 `Photino_CreateShortcut` and its two readers use the shell's own `IShellLink` objects, which is the
 only way to write a link Windows resolves and attributes notifications to. The other platforms have

@@ -344,6 +344,9 @@ mod platform {
         static MINIMUM: Cell<(c_int, c_int)> = const { Cell::new((0, 0)) };
         static MAXIMUM: Cell<(c_int, c_int)> = const { Cell::new((0, 0)) };
 
+        /// The last full-screen state, which a window manager updates asynchronously.
+        static FULLSCREEN: Cell<bool> = const { Cell::new(false) };
+
         /// Whether WebKit may grant the page's permission requests (camera, microphone, …).
         static GRANT_PERMISSIONS: Cell<bool> = const { Cell::new(true) };
 
@@ -376,6 +379,54 @@ mod platform {
 
     fn update(change: impl FnOnce(&mut Callbacks)) {
         CALLBACKS.with(|slot| change(&mut slot.borrow_mut()));
+    }
+
+    /// Applies the JSON the managed side passes as browser-control init parameters to WebKit
+    /// settings. Keys may be GObject property names (`enable-media-stream`) or the `set_`-prefixed
+    /// underscore form the managed documentation shows (`set_enable_media_stream`).
+    fn apply_web_settings(settings: &webkit2gtk::Settings, raw: &str) {
+        use glib::prelude::*;
+
+        let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(raw) else {
+            return;
+        };
+
+        for (name, value) in entries {
+            let key = name.trim_start_matches("set_").replace('_', "-");
+
+            let Some(spec) = settings.find_property(&key) else {
+                continue;
+            };
+
+            let wanted = spec.value_type();
+            let gvalue = match value {
+                serde_json::Value::Bool(value) if wanted == bool::static_type() => value.to_value(),
+                serde_json::Value::Number(value) if wanted == i32::static_type() => {
+                    (value.as_i64().unwrap_or_default() as i32).to_value()
+                }
+                serde_json::Value::Number(value) if wanted == u32::static_type() => {
+                    (value.as_u64().unwrap_or_default() as u32).to_value()
+                }
+                serde_json::Value::Number(value) if wanted == i64::static_type() => {
+                    value.as_i64().unwrap_or_default().to_value()
+                }
+                serde_json::Value::Number(value) if wanted == u64::static_type() => {
+                    value.as_u64().unwrap_or_default().to_value()
+                }
+                serde_json::Value::Number(value) if wanted == f64::static_type() => {
+                    value.as_f64().unwrap_or_default().to_value()
+                }
+                serde_json::Value::Number(value) if wanted == f32::static_type() => {
+                    (value.as_f64().unwrap_or_default() as f32).to_value()
+                }
+                serde_json::Value::String(value) if wanted == String::static_type() => {
+                    value.to_value()
+                }
+                _ => continue,
+            };
+
+            settings.set_property_from_value(&key, &gvalue);
+        }
     }
 
     /// Gives the window manager the smallest and largest size the window may take. GDK replaces the
@@ -439,6 +490,7 @@ mod platform {
 
         MINIMUM.with(|slot| slot.set((params.min_width, params.min_height)));
         MAXIMUM.with(|slot| slot.set((params.max_width, params.max_height)));
+        FULLSCREEN.with(|slot| slot.set(params.full_screen != 0));
 
         if params.min_width > 0
             || params.min_height > 0
@@ -538,6 +590,10 @@ mod platform {
             if let Some(agent) = text(params.user_agent) {
                 settings.set_user_agent(Some(&agent));
             }
+
+            if let Some(raw) = text(params.browser_control_init_parameters) {
+                apply_web_settings(&settings, &raw);
+            }
         }
 
         if let Some(manager) = webkit2gtk::WebViewExt::website_data_manager(&view) {
@@ -632,6 +688,7 @@ mod platform {
             let state = event.new_window_state();
             let now_maximized = state.contains(WindowState::MAXIMIZED);
             let now_minimized = state.contains(WindowState::ICONIFIED);
+            FULLSCREEN.with(|slot| slot.set(state.contains(WindowState::FULLSCREEN)));
 
             let (was_maximized, was_minimized) = STATE.with(|slot| {
                 std::mem::replace(&mut *slot.borrow_mut(), (now_maximized, now_minimized))
@@ -794,7 +851,29 @@ mod platform {
 
     pub fn set_max_size(width: c_int, height: c_int) {
         MAXIMUM.with(|slot| slot.set((width, height)));
-        with(|window| apply_size_limits(&window.window));
+
+        with(|window| {
+            apply_size_limits(&window.window);
+
+            // The hints only apply to the next resize the window manager makes, so a window that
+            // is already larger is brought back under the limit here.
+            let (current_width, current_height) = window.window.size();
+            let (min_width, min_height) = MINIMUM.with(|slot| slot.get());
+            let target_width = if width > 0 {
+                current_width.min(width).max(min_width.max(0))
+            } else {
+                current_width
+            };
+            let target_height = if height > 0 {
+                current_height.min(height).max(min_height.max(0))
+            } else {
+                current_height
+            };
+
+            if (target_width, target_height) != (current_width, current_height) {
+                window.window.resize(target_width, target_height);
+            }
+        });
     }
 
     pub fn set_position(x: c_int, y: c_int) {
@@ -875,6 +954,8 @@ mod platform {
     }
 
     pub fn set_full_screen(full: bool) {
+        FULLSCREEN.with(|slot| slot.set(full));
+
         with(|window| {
             if full {
                 window.window.fullscreen();
@@ -885,14 +966,9 @@ mod platform {
     }
 
     pub fn get_full_screen() -> bool {
-        with(|window| {
-            window
-                .window
-                .window()
-                .map(|gdk| gdk.state().contains(gtk::gdk::WindowState::FULLSCREEN))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
+        // The window manager may take a moment to apply the change, so the requested state is what
+        // the managed side reads back; a state event updates it when the window manager reports.
+        FULLSCREEN.with(|slot| slot.get())
     }
 
     pub fn restore() {

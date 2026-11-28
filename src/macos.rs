@@ -4,18 +4,25 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_int;
 use std::sync::Mutex;
 
+use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
     NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBackingStoreType, NSEvent,
-    NSFloatingWindowLevel, NSModalResponse, NSModalResponseOK, NSNormalWindowLevel, NSOpenPanel,
-    NSSavePanel, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSFloatingWindowLevel, NSImage, NSModalResponse, NSModalResponseOK, NSNormalWindowLevel,
+    NSOpenPanel, NSSavePanel, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSCopying, NSData, NSDictionary, NSHTTPURLResponse, NSNotification,
-    NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger, NSURLRequest, NSURL,
+    ns_string, NSArray, NSBundle, NSCopying, NSData, NSDictionary, NSHTTPURLResponse,
+    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger,
+    NSURLRequest, NSURL,
+};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
@@ -653,6 +660,10 @@ pub fn create(params: &PhotinoInitParams) -> bool {
 
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&title));
+
+    if let Some(icon) = text(params.window_icon_file) {
+        set_icon_file(&icon);
+    }
     window.setLevel(if params.topmost != 0 {
         NSFloatingWindowLevel
     } else {
@@ -757,6 +768,12 @@ pub fn create(params: &PhotinoInitParams) -> bool {
     let webview = unsafe {
         WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &configuration)
     };
+
+    if let Some(raw) = text(params.browser_control_init_parameters) {
+        // SAFETY: reading the preferences of the live configuration created above.
+        let preferences = unsafe { webview.configuration().preferences() };
+        apply_preferences(&preferences, &raw);
+    }
 
     webview.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -1133,8 +1150,20 @@ pub fn screen_dpi() -> u32 {
         .unwrap_or(96)
 }
 
-pub fn set_icon_file(_path: &str) {
-    // macOS windows have no icon of their own; the application icon is used.
+pub fn set_icon_file(path: &str) {
+    // A window has no icon of its own on macOS, but the managed side's icon can still replace the
+    // image the Dock and the application switcher show.
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path));
+    let Some(image) = image else {
+        return;
+    };
+
+    // SAFETY: the image was just loaded and the application is live on the main thread.
+    unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
 }
 
 pub fn set_transparent(transparent: bool) {
@@ -1167,6 +1196,48 @@ pub fn set_context_menu(enabled: bool) {
         let script = format!("window.__photinoContextMenu = {enabled}");
         // SAFETY: evaluating a script the web view copies.
         unsafe { view.evaluateJavaScript_completionHandler(&NSString::from_str(&script), None) };
+    }
+}
+
+/// Applies the JSON the managed side passes as browser-control init parameters to WKPreferences,
+/// which reads them through the same keys its Objective-C properties use.
+fn apply_preferences(preferences: &objc2_web_kit::WKPreferences, raw: &str) {
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(raw) else {
+        return;
+    };
+
+    for (name, value) in entries {
+        let key = NSString::from_str(&name);
+
+        // SAFETY: `setValue:forKey:` is what the WKPreferences properties are exposed through; the
+        // value objects are the ones AppKit expects for the JSON types.
+        unsafe {
+            match value {
+                serde_json::Value::Bool(value) => {
+                    let number: Retained<NSObject> =
+                        msg_send![objc2::class!(NSNumber), numberWithBool: value];
+                    let _: () = msg_send![preferences, setValue: &*number, forKey: &*key];
+                }
+                serde_json::Value::Number(value) => {
+                    if let Some(value) = value.as_i64() {
+                        let number: Retained<NSObject> = msg_send![
+                            objc2::class!(NSNumber),
+                            numberWithInteger: value as isize
+                        ];
+                        let _: () = msg_send![preferences, setValue: &*number, forKey: &*key];
+                    } else if let Some(value) = value.as_f64() {
+                        let number: Retained<NSObject> =
+                            msg_send![objc2::class!(NSNumber), numberWithDouble: value];
+                        let _: () = msg_send![preferences, setValue: &*number, forKey: &*key];
+                    }
+                }
+                serde_json::Value::String(value) => {
+                    let value = NSString::from_str(&value);
+                    let _: () = msg_send![preferences, setValue: &*value, forKey: &*key];
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -1608,6 +1679,95 @@ thread_local! {
     static NOTIFICATION_ENABLED: Cell<bool> = const { Cell::new(true) };
 }
 
+/// The action a delivered notification reports when it is clicked, keyed by its identifier.
+static NOTIFICATION_CALLBACKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, (String, NotificationCallback)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The identifiers still waiting for a click, oldest first, so the list cannot grow forever.
+static NOTIFICATION_ORDER: std::sync::LazyLock<Mutex<std::collections::VecDeque<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+
+static NOTIFICATION_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PhotinoNotificationDelegate"]
+    struct NotificationDelegate;
+
+    unsafe impl NSObjectProtocol for NotificationDelegate {}
+
+    unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            // A notification from an app that is in front is otherwise swallowed.
+            completion_handler.call((UNNotificationPresentationOptions::Banner
+                | UNNotificationPresentationOptions::List
+                | UNNotificationPresentationOptions::Sound,));
+        }
+
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn did_receive(
+            &self,
+            _center: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            completion_handler: &DynBlock<dyn Fn()>,
+        ) {
+            let identifier = response.notification().request().identifier().to_string();
+            let entry = NOTIFICATION_CALLBACKS
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&identifier));
+
+            if let Ok(mut order) = NOTIFICATION_ORDER.lock() {
+                order.retain(|id| id != &identifier);
+            }
+
+            if let Some((action, callback)) = entry {
+                if let Ok(action) = std::ffi::CString::new(action) {
+                    callback(action.as_ptr());
+                }
+            }
+
+            completion_handler.call(());
+        }
+    }
+);
+
+impl NotificationDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm);
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+thread_local! {
+    static NOTIFICATION_DELEGATE: RefCell<Option<Retained<NotificationDelegate>>> =
+        const { RefCell::new(None) };
+    static NOTIFICATION_AUTHORIZED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The application's notification centre with this process's delegate installed.
+fn user_notification_center(mtm: MainThreadMarker) -> Retained<UNUserNotificationCenter> {
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+
+    let delegate = NOTIFICATION_DELEGATE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let delegate = slot.get_or_insert_with(|| NotificationDelegate::new(mtm));
+        delegate.clone()
+    });
+
+    center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    center
+}
+
 pub fn show_notification(title: &str, body: &str) {
     let _ = show_notification_ex(title, body, "", "", "", "", None);
 }
@@ -1615,11 +1775,11 @@ pub fn show_notification(title: &str, body: &str) {
 pub fn show_notification_ex(
     title: &str,
     body: &str,
-    _action: &str,
+    action: &str,
     _button: &str,
     _image: &str,
     _attribution: &str,
-    _callback: Option<NotificationCallback>,
+    callback: Option<NotificationCallback>,
 ) -> bool {
     // UserNotifications needs an application bundle with an identifier, which an unbundled binary
     // does not have. `osascript` goes through the same notification centre and works either way,
@@ -1628,6 +1788,62 @@ pub fn show_notification_ex(
         return false;
     }
 
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return show_notification_via_osascript(title, body);
+    }
+
+    let center = user_notification_center(mtm);
+
+    if !NOTIFICATION_AUTHORIZED.with(|slot| slot.replace(true)) {
+        let handler = RcBlock::new(|_granted: Bool, _error: *mut objc2_foundation::NSError| {});
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &handler,
+        );
+    }
+
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+
+    let identifier = format!(
+        "photino-notification-{}",
+        NOTIFICATION_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&identifier),
+        &content,
+        None,
+    );
+
+    if let Some(callback) = callback {
+        if let Ok(mut map) = NOTIFICATION_CALLBACKS.lock() {
+            map.insert(identifier.clone(), (action.to_string(), callback));
+
+            if let Ok(mut order) = NOTIFICATION_ORDER.lock() {
+                order.push_back(identifier);
+
+                // A session keeps the newest 64, like the Windows toast store, so a click that
+                // never comes cannot keep an entry forever.
+                while order.len() > 64 {
+                    if let Some(oldest) = order.pop_front() {
+                        map.remove(&oldest);
+                    }
+                }
+            }
+        }
+    }
+
+    center.addNotificationRequest_withCompletionHandler(&request, None);
+    true
+}
+
+fn show_notification_via_osascript(title: &str, body: &str) -> bool {
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
         escape_applescript(body),
