@@ -15,6 +15,7 @@ pub type ClosingCallback = extern "C" fn() -> u8;
 pub type VoidCallback = extern "C" fn();
 pub type SizeCallback = extern "C" fn(c_int, c_int);
 pub type MessageCallback = extern "C" fn(*const c_char);
+pub type NotificationCallback = extern "C" fn(*const c_char);
 pub type PopupCallback =
     extern "C" fn(*const c_char, *const c_char, c_int, c_int, c_int, c_int) -> u8;
 pub type Action = extern "C" fn();
@@ -723,6 +724,28 @@ mod platform {
         }
     }
 
+    pub fn create_shortcut(
+        _link: &str,
+        _target: &str,
+        _arguments: &str,
+        _working: &str,
+        _description: &str,
+        _app_id: &str,
+        _icon: &str,
+        _icon_index: c_int,
+    ) -> bool {
+        // Linux has no shell links; the desktop entry this library writes is a different file.
+        false
+    }
+
+    pub fn shortcut_target(_link: &str) -> Option<String> {
+        None
+    }
+
+    pub fn shortcut_app_id(_link: &str) -> Option<String> {
+        None
+    }
+
     pub fn clear_browser_autofill() {
     // WebKitGTK keeps its form data in the web context; there is no per-view switch, and the managed
     // side only asks on Windows.
@@ -990,16 +1013,59 @@ pub fn start_dragging() {
     }
 
     pub fn show_notification(title: &str, body: &str) {
+        show_notification_ex(title, body, "", "", "", "", None);
+    }
+
+    pub fn show_notification_ex(
+        title: &str,
+        body: &str,
+        action: &str,
+        button: &str,
+        image: &str,
+        _attribution: &str,
+        callback: Option<NotificationCallback>,
+    ) -> bool {
         let title = title.to_string();
         let body = body.to_string();
+        let action = action.to_string();
+        let button = button.to_string();
+        let image = image.to_string();
 
         // The call goes over D-Bus, which must not run on the GTK loop.
         std::thread::spawn(move || {
-            let _ = notify_rust::Notification::new()
-                .summary(&title)
-                .body(&body)
-                .show();
+            let mut notification = notify_rust::Notification::new();
+            notification.summary(&title).body(&body);
+
+            if !image.is_empty() {
+                notification.icon(&image);
+            }
+
+            if !button.is_empty() {
+                notification.action("default", &button);
+            }
+
+            let Ok(handle) = notification.show() else {
+                return;
+            };
+
+            // The daemon reports the click on this thread, which is why the wait lives here and not
+            // on the window's.
+            let Some(callback) = callback else {
+                return;
+            };
+
+            let _ = handle.wait_for_action(|pressed| {
+                if pressed != "default" {
+                    return;
+                }
+
+                if let Ok(action) = CString::new(action.as_str()) {
+                    callback(action.as_ptr());
+                }
+            });
         });
+
+        true
     }
 
     /// Moves the window to the middle of the monitor it is on.

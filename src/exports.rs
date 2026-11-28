@@ -104,6 +104,39 @@ mod unsupported {
     }
     pub fn show_notification(_title: &str, _body: &str) {}
 
+    pub fn show_notification_ex(
+        _title: &str,
+        _body: &str,
+        _action: &str,
+        _button: &str,
+        _image: &str,
+        _attribution: &str,
+        _callback: Option<NotificationCallback>,
+    ) -> bool {
+        false
+    }
+
+    pub fn create_shortcut(
+        _link: &str,
+        _target: &str,
+        _arguments: &str,
+        _working: &str,
+        _description: &str,
+        _app_id: &str,
+        _icon: &str,
+        _icon_index: c_int,
+    ) -> bool {
+        false
+    }
+
+    pub fn shortcut_target(_link: &str) -> Option<String> {
+        None
+    }
+
+    pub fn shortcut_app_id(_link: &str) -> Option<String> {
+        None
+    }
+
     pub fn set_closing_callback(_callback: Option<ClosingCallback>) {}
     pub fn set_focus_in_callback(_callback: Option<VoidCallback>) {}
     pub fn set_focus_out_callback(_callback: Option<VoidCallback>) {}
@@ -455,6 +488,74 @@ pub extern "C" fn Photino_ShowNotification(
     body: *const c_char,
 ) {
     host::show_notification(&string(title), &string(body));
+}
+
+/// Shows a notification with the extras a plain one does not carry: an action that comes back
+/// through `callback` when the notification is clicked, a button for it, an image and an
+/// attribution line. Returns 1 when the notification was handed to the platform.
+#[no_mangle]
+pub extern "C" fn Photino_ShowNotificationEx(
+    _instance: *mut c_void,
+    title: *const c_char,
+    body: *const c_char,
+    action: *const c_char,
+    button: *const c_char,
+    image: *const c_char,
+    attribution: *const c_char,
+    callback: Option<NotificationCallback>,
+) -> u8 {
+    u8::from(host::show_notification_ex(
+        &string(title),
+        &string(body),
+        &string(action),
+        &string(button),
+        &string(image),
+        &string(attribution),
+        callback,
+    ))
+}
+
+/// Writes a shell link. Returns 1 when it was written; the platforms without `.lnk` return 0.
+#[no_mangle]
+pub extern "C" fn Photino_CreateShortcut(
+    _instance: *mut c_void,
+    link: *const c_char,
+    target: *const c_char,
+    arguments: *const c_char,
+    working: *const c_char,
+    description: *const c_char,
+    app_id: *const c_char,
+    icon: *const c_char,
+    icon_index: c_int,
+) -> u8 {
+    u8::from(host::create_shortcut(
+        &string(link),
+        &string(target),
+        &string(arguments),
+        &string(working),
+        &string(description),
+        &string(app_id),
+        &string(icon),
+        icon_index,
+    ))
+}
+
+/// The executable a shell link starts, or null when it cannot be read.
+#[no_mangle]
+pub extern "C" fn Photino_GetShortcutTarget(_instance: *mut c_void, link: *const c_char) -> *mut c_char {
+    match host::shortcut_target(&string(link)) {
+        Some(target) => to_c(target),
+        None => ptr::null_mut(),
+    }
+}
+
+/// The AppUserModelID a shell link carries, or null when it carries none.
+#[no_mangle]
+pub extern "C" fn Photino_GetShortcutAppId(_instance: *mut c_void, link: *const c_char) -> *mut c_char {
+    match host::shortcut_app_id(&string(link)) {
+        Some(app_id) => to_c(app_id),
+        None => ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

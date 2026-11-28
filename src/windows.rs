@@ -211,9 +211,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_NOTIFY => {
-            // SAFETY: the boxed pair was handed over by show_notification.
-            let (title, body) = *unsafe { Box::from_raw(lparam.0 as *mut (String, String)) };
-            notifications::show_toast(&title, &body);
+            // SAFETY: the boxed notification was handed over by show_notification_ex.
+            let notification = unsafe { Box::from_raw(lparam.0 as *mut notifications::Notification) };
+            notifications::show_toast(&notification);
             LRESULT(0)
         }
         WM_INVOKE => {
@@ -1733,5 +1733,61 @@ mod dialogs;
 #[path = "windows/notifications.rs"]
 mod notifications;
 
+#[path = "windows/shortcuts.rs"]
+mod shortcuts;
+
 pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file};
-pub use notifications::show_notification;
+
+pub fn show_notification(title: &str, body: &str) {
+    let _ = notifications::show_notification_ex(notifications::Notification::plain(title, body));
+}
+
+pub fn show_notification_ex(
+    title: &str,
+    body: &str,
+    action: &str,
+    button: &str,
+    image: &str,
+    attribution: &str,
+    callback: Option<NotificationCallback>,
+) -> bool {
+    notifications::show_notification_ex(notifications::Notification {
+        title: title.to_string(),
+        body: body.to_string(),
+        action: action.to_string(),
+        button: button.to_string(),
+        image: image.to_string(),
+        attribution: attribution.to_string(),
+        callback,
+    })
+}
+
+pub fn create_shortcut(
+    link: &str,
+    target: &str,
+    arguments: &str,
+    working: &str,
+    description: &str,
+    app_id: &str,
+    icon: &str,
+    icon_index: c_int,
+) -> bool {
+    shortcuts::create(
+        link,
+        target,
+        arguments,
+        working,
+        description,
+        app_id,
+        icon,
+        icon_index,
+    )
+}
+
+pub fn shortcut_target(link: &str) -> Option<String> {
+    shortcuts::target(link)
+}
+
+pub fn shortcut_app_id(link: &str) -> Option<String> {
+    shortcuts::app_id(link)
+}

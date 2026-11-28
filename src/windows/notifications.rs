@@ -1,55 +1,88 @@
 // Windows toasts: the registry entry, the Start Menu shortcut Windows attributes them to, and the
 // WinRT notification itself. Called from the window thread.
 
-use windows::core::{Interface, GUID, HSTRING};
+use std::sync::Mutex;
+
+use windows::core::{Interface, HSTRING, IInspectable};
+use windows::Foundation::TypedEventHandler;
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::IShellLinkW;
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
+use windows::ApplicationModel::Activation::ToastNotificationActivatedEventArgs;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
+use super::shortcuts;
 use super::{hwnd, trace, with, WM_NOTIFY};
+use crate::NotificationCallback;
 
-/// The class id shobjidl.h gives the shell link object.
-const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+/// One toast on its way to the window thread: the plain notification carries empty extras.
+pub(super) struct Notification {
+    pub title: String,
+    pub body: String,
+    pub action: String,
+    pub button: String,
+    pub image: String,
+    pub attribution: String,
+    pub callback: Option<NotificationCallback>,
+}
 
-/// The AppUserModelID a shell link carries, from propkey.h.
-const PKEY_APP_USER_MODEL_ID: windows::Win32::Foundation::PROPERTYKEY =
-    windows::Win32::Foundation::PROPERTYKEY {
-        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
-        pid: 5,
-    };
-pub fn show_notification(title: &str, body: &str) {
+impl Notification {
+    pub fn plain(title: &str, body: &str) -> Self {
+        Self {
+            title: title.to_string(),
+            body: body.to_string(),
+            action: String::new(),
+            button: String::new(),
+            image: String::new(),
+            attribution: String::new(),
+            callback: None,
+        }
+    }
+}
+
+/// The toasts that are still on screen or in the notification centre. Windows raises a click long
+/// after `Show` returned, on an event that only fires while the object is alive.
+struct Live {
+    /// The toast itself: dropping it removes the object WinRT would raise the click on.
+    #[allow(dead_code)]
+    notification: ToastNotification,
+    #[allow(dead_code)]
+    handler: Option<TypedEventHandler<ToastNotification, IInspectable>>,
+}
+
+// SAFETY: both are agile WinRT objects. They are created, shown and dropped on the window thread;
+// the handler is only ever invoked by WinRT, and it does nothing but call a managed function.
+unsafe impl Send for Live {}
+
+/// Enough for a session's notifications without holding every toast forever.
+const LIVE_LIMIT: usize = 64;
+
+static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
+
+pub fn show_notification_ex(notification: Notification) -> bool {
     let Some(hwnd) = hwnd() else {
-        return;
+        return false;
     };
 
     // A toast needs COM on the thread that shows it, which is the window's own thread.
     let on_window_thread = unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() };
 
     if on_window_thread {
-        show_toast(title, body);
-        return;
+        return show_toast(&notification);
     }
 
-    let message = Box::into_raw(Box::new((title.to_string(), body.to_string())));
+    let message = Box::into_raw(Box::new(notification));
 
-    // SAFETY: posted to this thread's queue, where the window procedure frees it.
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_NOTIFY, WPARAM(0), LPARAM(message as isize));
-    }
+    // SAFETY: posted to this thread's queue, where the window procedure frees it. A toast that is
+    // still on its way counts as shown.
+    unsafe { PostMessageW(Some(hwnd), WM_NOTIFY, WPARAM(0), LPARAM(message as isize)).is_ok() }
 }
 
 /// Raises one toast for the window's AppUserModelID.
-pub(super) fn show_toast(title: &str, body: &str) {
-    trace("show_toast: enter");
+pub(super) fn show_toast(notification: &Notification) -> bool {
     let Some((app_id, notifications, icon)) = with(|window| {
         (
             window.app_id.clone(),
@@ -57,56 +90,157 @@ pub(super) fn show_toast(title: &str, body: &str) {
             window.icon.clone(),
         )
     }) else {
-        return;
+        return false;
     };
 
     if !notifications || app_id.is_empty() {
-        return;
+        return false;
     }
 
-    trace(&format!(
-        "show_toast: app_id={app_id:?} enabled={notifications}"
-    ));
     register_app_id(&app_id, &app_id, icon.as_deref());
-    trace("show_toast: registered");
 
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        escape_xml(title),
-        escape_xml(body)
-    );
+    let xml = toast_xml(notification);
 
     // The WinRT calls are safe wrappers; the thread was prepared by CoInitializeEx in create().
     #[allow(unused_unsafe)]
     unsafe {
         let Ok(document) = windows::Data::Xml::Dom::XmlDocument::new() else {
             trace("toast: could not create the document");
-            return;
+            return false;
         };
 
         if let Err(error) = document.LoadXml(&HSTRING::from(xml.as_str())) {
             trace(&format!("toast: invalid xml ({error:?})"));
-            return;
+            return false;
         }
 
-        let Ok(notification) = ToastNotification::CreateToastNotification(&document) else {
+        let Ok(toast) = ToastNotification::CreateToastNotification(&document) else {
             trace("toast: could not create the notification");
-            return;
+            return false;
+        };
+
+        let handler = match notification.callback {
+            Some(callback) => {
+                let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(
+                    move |_, args| {
+                        let argument = args
+                            .as_ref()
+                            .and_then(|args| args.cast::<ToastNotificationActivatedEventArgs>().ok())
+                            .and_then(|args| args.Argument().ok())
+                            .map(|argument| argument.to_string())
+                            .unwrap_or_default();
+
+                        invoke(callback, &argument);
+
+                        Ok(())
+                    },
+                );
+
+                match toast.Activated(&handler) {
+                    Ok(_) => Some(handler),
+                    Err(error) => {
+                        trace(&format!("toast: could not listen for a click ({error:?})"));
+                        None
+                    }
+                }
+            }
+            None => None,
         };
 
         let id = HSTRING::from(app_id.as_str());
 
-        trace("show_toast: notifier");
         match ToastNotificationManager::CreateToastNotifierWithId(&id) {
             Ok(notifier) => {
-                trace("show_toast: showing");
-                if let Err(error) = notifier.Show(&notification) {
+                if let Err(error) = notifier.Show(&toast) {
                     trace(&format!("toast: Show failed ({error:?})"));
+                    return false;
                 }
             }
-            Err(error) => trace(&format!("toast: no notifier for {app_id:?} ({error:?})")),
+            Err(error) => {
+                trace(&format!("toast: no notifier for {app_id:?} ({error:?})"));
+                return false;
+            }
         }
+
+        // Held so the click can still arrive; the oldest goes once the list is long.
+        if let Ok(mut live) = LIVE.lock() {
+            if live.len() >= LIVE_LIMIT {
+                live.remove(0);
+            }
+
+            live.push(Live {
+                notification: toast,
+                handler,
+            });
+        }
+
+        true
     }
+}
+
+/// Calls the managed side back with the action, in the encoding the other callback strings use.
+fn invoke(callback: NotificationCallback, action: &str) {
+    let units: Vec<u16> = action.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: the callback is a managed delegate the managed side keeps alive for the process.
+    callback(units.as_ptr() as *const std::ffi::c_char);
+}
+
+/// The toast a notification describes: the texts, the optional attribution and image, and the
+/// action a click hands back.
+fn toast_xml(notification: &Notification) -> String {
+    let launch = if notification.action.is_empty() {
+        String::new()
+    } else {
+        format!(" launch=\"{}\"", escape_xml(&notification.action))
+    };
+
+    let mut xml =
+        format!("<toast{launch} duration=\"long\"><visual><binding template=\"ToastGeneric\">");
+
+    xml.push_str(&format!(
+        "<text>{}</text><text>{}</text>",
+        escape_xml(&notification.title),
+        escape_xml(&notification.body)
+    ));
+
+    if !notification.attribution.is_empty() {
+        xml.push_str(&format!(
+            "<text placement=\"attribution\">{}</text>",
+            escape_xml(&notification.attribution)
+        ));
+    }
+
+    if !notification.image.is_empty() {
+        xml.push_str(&format!(
+            "<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/>",
+            escape_xml(&file_uri(&notification.image))
+        ));
+    }
+
+    xml.push_str("</binding></visual>");
+
+    if !notification.button.is_empty() && !notification.action.is_empty() {
+        xml.push_str(&format!(
+            "<actions><action content=\"{}\" arguments=\"{}\" activationType=\"foreground\"/></actions>",
+            escape_xml(&notification.button),
+            escape_xml(&notification.action)
+        ));
+    }
+
+    xml.push_str("</toast>");
+
+    xml
+}
+
+/// A file path as the URI a toast image wants.
+fn file_uri(path: &str) -> String {
+    let absolute = std::path::Path::new(path)
+        .canonicalize()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+
+    format!("file:///{}", absolute.replace('\\', "/"))
 }
 
 /// Registers the id with Windows: the registry entry gives the toast its name and icon, and the
@@ -149,11 +283,35 @@ fn register_app_id(app_id: &str, display_name: &str, icon: Option<&str>) {
         let _ = RegCloseKey(key);
     }
 
-    create_shortcut(app_id, display_name, &exe);
+    let Some(app_data) = std::env::var_os("APPDATA") else {
+        return;
+    };
+
+    let link = std::path::Path::new(&app_data)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join(format!("{}.lnk", sanitize(app_id)));
+
+    // The same link `create_shortcut` writes for the app id, kept next to the code that needs it.
+    let _ = shortcuts::create(
+        &link.to_string_lossy(),
+        &exe,
+        "",
+        "",
+        display_name,
+        app_id,
+        &exe,
+        0,
+    );
 }
 
-fn set_registry_string(key: HKEY, name: &str, value: &str) {
+fn set_registry_string(key: windows::Win32::System::Registry::HKEY, name: &str, value: &str) {
+    use windows::Win32::System::Registry::{RegSetValueExW, REG_SZ};
+
     let units: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+
     // SAFETY: the units are alive for the length of the call.
     let bytes = unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
 
@@ -163,52 +321,14 @@ fn set_registry_string(key: HKEY, name: &str, value: &str) {
     }
 }
 
-fn set_registry_dword(key: HKEY, name: &str, value: u32) {
+fn set_registry_dword(key: windows::Win32::System::Registry::HKEY, name: &str, value: u32) {
+    use windows::Win32::System::Registry::{RegSetValueExW, REG_DWORD};
+
     let bytes = value.to_le_bytes();
 
     // SAFETY: same as above.
     unsafe {
         let _ = RegSetValueExW(key, &HSTRING::from(name), None, REG_DWORD, Some(&bytes));
-    }
-}
-
-fn create_shortcut(app_id: &str, display_name: &str, exe: &str) {
-    let Some(app_data) = std::env::var_os("APPDATA") else {
-        return;
-    };
-
-    let directory = std::path::Path::new(&app_data)
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs");
-
-    let _ = std::fs::create_dir_all(&directory);
-
-    let file = directory.join(format!("{}.lnk", sanitize(app_id)));
-    let path = HSTRING::from(file.to_string_lossy().as_ref());
-
-    // SAFETY: a shell link on this thread's COM apartment.
-    unsafe {
-        let Ok(link) =
-            CoCreateInstance::<_, IShellLinkW>(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER)
-        else {
-            return;
-        };
-
-        let _ = link.SetPath(&HSTRING::from(exe));
-        let _ = link.SetIconLocation(&HSTRING::from(exe), 0);
-        let _ = link.SetDescription(&HSTRING::from(display_name));
-
-        if let Ok(store) = link.cast::<IPropertyStore>() {
-            let value = PROPVARIANT::from(app_id);
-            let _ = store.SetValue(&PKEY_APP_USER_MODEL_ID, &value);
-            let _ = store.Commit();
-        }
-
-        if let Ok(persist) = link.cast::<IPersistFile>() {
-            let _ = persist.Save(&path, true);
-        }
     }
 }
 

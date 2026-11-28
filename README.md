@@ -20,14 +20,25 @@ wired, but has only been built by CI, never run.
 | Window icons, zoom, dpi, monitors, dragging, centring | done | done | partial |
 | Native dialogs (open/save/folder/message) | done | done | done |
 | Custom schemes, answered by managed code | done | done | done |
-| Notifications | done | done | done |
+| Notifications, and the click an action reports | done | done | shown, no click |
 | Maximized/minimized/restored callbacks | done | done | done |
 | Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
 | Clearing the browser's autofill data | n/a | done | n/a |
+| Shell links (`CreateShortcut`, `ReadTarget`, `ReadAppUserModelId`) | n/a | done | n/a |
 
 macOS has no window icons, and the zoom value is remembered rather than read back from the web
 view. AppKit has no "begin resize" call, so `StartResizing` on macOS follows the mouse itself while
 the button is held — the only part of the macOS backend written without a Mac to try it on.
+
+A notification can carry an action: `Photino_ShowNotificationEx` puts it in the toast, listens for
+the click and calls the managed side back with it, and on Linux it is the notification daemon's
+default action. Windows reports the click through `ToastNotification.Activated`, which needs the
+toast object to stay alive — a session keeps the newest 64 and drops the oldest. macOS shows the
+notification through `osascript`, which cannot report a click.
+
+`Photino_CreateShortcut` and its two readers use the shell's own `IShellLink` objects, which is the
+only way to write a link Windows resolves and attributes notifications to. The other platforms have
+no `.lnk` and return zero/null.
 
 The callbacks the managed side can replace after the window exists (`Photino_Set…Callback`) write
 to the same slot the constructor fills, so a later registration takes effect on the next event
@@ -40,7 +51,8 @@ src/lib.rs                 shared types, settings, the Linux backend
 src/exports.rs             the C ABI
 src/windows.rs             the window, WebView2, window calls, the message loop
 src/windows/dialogs.rs     the shell dialogs and the message box
-src/windows/notifications.rs  the toast, its app id and its Start Menu shortcut
+src/windows/notifications.rs  the toast, its app id and the click it reports
+src/windows/shortcuts.rs   shell links: writing one, and reading its target and app id
 src/macos.rs               the window, WKWebView, window calls
 ```
 

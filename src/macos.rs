@@ -1482,18 +1482,54 @@ pub fn show_message(title: &str, text: &str, buttons: c_int, icon: c_int) -> c_i
 }
 
 pub fn show_notification(title: &str, body: &str) {
+    let _ = show_notification_ex(title, body, "", "", "", "", None);
+}
+
+pub fn show_notification_ex(
+    title: &str,
+    body: &str,
+    _action: &str,
+    _button: &str,
+    _image: &str,
+    _attribution: &str,
+    _callback: Option<NotificationCallback>,
+) -> bool {
     // UserNotifications needs an application bundle with an identifier, which an unbundled binary
-    // does not have. `osascript` goes through the same notification centre and works either way.
+    // does not have. `osascript` goes through the same notification centre and works either way,
+    // but it cannot report a click back.
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
         escape_applescript(body),
         escape_applescript(title)
     );
 
-    let _ = std::process::Command::new("osascript")
+    std::process::Command::new("osascript")
         .arg("-e")
         .arg(script)
-        .spawn();
+        .spawn()
+        .is_ok()
+}
+
+pub fn create_shortcut(
+    _link: &str,
+    _target: &str,
+    _arguments: &str,
+    _working: &str,
+    _description: &str,
+    _app_id: &str,
+    _icon: &str,
+    _icon_index: c_int,
+) -> bool {
+    // macOS has aliases and `.webloc` files, neither of which the managed side asks for.
+    false
+}
+
+pub fn shortcut_target(_link: &str) -> Option<String> {
+    None
+}
+
+pub fn shortcut_app_id(_link: &str) -> Option<String> {
+    None
 }
 
 /// The text an AppleScript string literal carries, with the characters it would otherwise read.

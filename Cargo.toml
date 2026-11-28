@@ -77,11 +77,13 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
     "Win32_Security",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Com_StructuredStorage",
     "Data_Xml_Dom",
     "UI_Notifications",
+    "ApplicationModel_Activation",
     "Foundation",
     "Foundation_Collections",
 ] }
