@@ -75,10 +75,14 @@ $sourceHash = (Get-FileHash $library -Algorithm SHA256).Hash
 
 foreach ($target in $settings.targets) {
     $libs = if ($target.libsDirectory) { $target.libsDirectory } else { $libsDefault }
-    $directory = Join-Path $target.path $libs
 
-    if (-not (Test-Path $target.path)) {
-        Write-Warning "Skipping $($target.name): $($target.path) does not exist"
+    # A target path in the config is relative to this repository, not to wherever the script was
+    # started from, so running it from another folder does not silently find nothing.
+    $app = [IO.Path]::GetFullPath($target.path, $PSScriptRoot)
+    $directory = Join-Path $app $libs
+
+    if (-not (Test-Path $app)) {
+        Write-Warning "Skipping $($target.name): $app does not exist"
         continue
     }
 

@@ -52,19 +52,32 @@ if [[ ! -f "$library" ]]; then
     exit 1
 fi
 
+# cmp is not installed in every bash (Git Bash and MSYS2, for one), so the comparison is a hash:
+# sha256sum, then the macOS shasum, then POSIX cksum.
+file_hash() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1"
+    else cksum < "$1"
+    fi
+}
+
 # The config is read with node, which every checkout using this script already has for the bridge.
 while IFS=$'\t' read -r name path libs; do
     [[ -z "$name" ]] && continue
 
-    if [[ ! -d "$path" ]]; then
-        echo "Skipping $name: $path does not exist" >&2
+    # A target path in the config is relative to this repository, not to wherever the script was
+    # started from.
+    if [[ "$path" = /* ]]; then target="$path"; else target="$root/$path"; fi
+
+    if [[ ! -d "$target" ]]; then
+        echo "Skipping $name: $target does not exist" >&2
         continue
     fi
 
-    directory="$path/$libs"
+    directory="$target/$libs"
     mkdir -p "$directory"
 
-    if [[ -f "$directory/$deployed" ]] && cmp -s "$library" "$directory/$deployed"; then
+    if [[ -f "$directory/$deployed" ]] && [[ "$(file_hash "$library")" = "$(file_hash "$directory/$deployed")" ]]; then
         echo "Up to date: $directory/$deployed"
         continue
     fi
