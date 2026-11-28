@@ -230,6 +230,22 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        tray::WM_TRAY => {
+            tray::handle_click(lparam);
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            hotkeys::handle(wparam);
+            LRESULT(0)
+        }
+        hotkeys::WM_REGISTER_HOTKEY => {
+            hotkeys::handle_register(lparam);
+            LRESULT(0)
+        }
+        hotkeys::WM_UNREGISTER_HOTKEY => {
+            hotkeys::handle_unregister(wparam);
+            LRESULT(0)
+        }
         WM_INVOKE => {
             // SAFETY: the pointer was posted by invoke() with the caller still waiting.
             unsafe {
@@ -1063,6 +1079,10 @@ pub fn create(params: &PhotinoInitParams) -> bool {
         mark("create: shown");
     }
 
+    // A tray icon or a hot key asked for while the app was starting can be set up now.
+    tray::build_pending();
+    hotkeys::apply_pending();
+
     true
 }
 
@@ -1755,11 +1775,38 @@ pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceC
 #[path = "windows/dialogs.rs"]
 mod dialogs;
 
+#[path = "windows/hotkeys.rs"]
+mod hotkeys;
+
 #[path = "windows/notifications.rs"]
 mod notifications;
 
 #[path = "windows/shortcuts.rs"]
 mod shortcuts;
+
+#[path = "windows/tray.rs"]
+mod tray;
+
+pub fn set_tray_icon(
+    tooltip: &str,
+    icon_file: &str,
+    menu: &str,
+    callback: Option<TrayCallback>,
+) -> bool {
+    tray::set(tooltip, icon_file, menu, callback)
+}
+
+pub fn remove_tray_icon() {
+    tray::remove();
+}
+
+pub fn register_hotkey(id: c_int, combination: &str, callback: HotkeyCallback) -> bool {
+    hotkeys::register(id, combination, callback)
+}
+
+pub fn unregister_hotkey(id: c_int) {
+    hotkeys::unregister(id);
+}
 
 pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file};
 

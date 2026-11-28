@@ -25,6 +25,8 @@ wired, but has only been built by CI, never run.
 | Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
 | Clearing the browser's autofill data | n/a | done | n/a |
 | Shell links (`CreateShortcut`, `ReadTarget`, `ReadAppUserModelId`) | n/a | done | n/a |
+| Tray icon and its menu | done | done | n/a |
+| Global hot keys | n/a | done | n/a |
 
 macOS has no window icons, and the zoom value is remembered rather than read back from the web
 view. AppKit has no "begin resize" call, so `StartResizing` on macOS follows the mouse itself while
@@ -40,6 +42,13 @@ notification through `osascript`, which cannot report a click.
 only way to write a link Windows resolves and attributes notifications to. The other platforms have
 no `.lnk` and return zero/null.
 
+The tray icon is `Shell_NotifyIcon` on the window's message queue on Windows, and GTK's status icon
+on Linux. Both accept a request before the window exists — an app sets its tray up at startup — and
+build it as the window is created. Windows hot keys are `RegisterHotKey` on the same queue, also
+queued until the window exists; Linux has no desktop-wide grab this backend can make (Wayland does
+not offer one, and X11 needs the Xlib the toolkit hides), so `Photino_RegisterHotkey` answers zero
+there.
+
 The callbacks the managed side can replace after the window exists (`Photino_Set…Callback`) write
 to the same slot the constructor fills, so a later registration takes effect on the next event
 instead of being ignored.
@@ -53,6 +62,8 @@ src/windows.rs             the window, WebView2, window calls, the message loop
 src/windows/dialogs.rs     the shell dialogs and the message box
 src/windows/notifications.rs  the toast, its app id and the click it reports
 src/windows/shortcuts.rs   shell links: writing one, and reading its target and app id
+src/windows/tray.rs        the notification-area icon and its menu
+src/windows/hotkeys.rs     global hot keys, queued until the window exists
 src/macos.rs               the window, WKWebView, window calls
 ```
 

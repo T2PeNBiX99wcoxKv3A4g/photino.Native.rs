@@ -1131,6 +1131,27 @@ fn update(change: impl FnOnce(&mut Callbacks)) {
     }
 }
 
+pub fn set_tray_icon(
+    _tooltip: &str,
+    _icon_file: &str,
+    _menu: &str,
+    _callback: Option<TrayCallback>,
+) -> bool {
+    // The menu bar belongs to the application bundle; a status item needs more AppKit wiring than
+    // this backend has.
+    false
+}
+
+pub fn remove_tray_icon() {}
+
+pub fn register_hotkey(_id: c_int, _combination: &str, _callback: HotkeyCallback) -> bool {
+    // A global hot key needs either Carbon or a session event tap, neither of which this backend
+    // sets up yet.
+    false
+}
+
+pub fn unregister_hotkey(_id: c_int) {}
+
 pub fn clear_browser_autofill() {
     // WKWebView has no API that drops the saved form values; the managed side only asks on Windows.
 }

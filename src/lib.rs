@@ -16,6 +16,10 @@ pub type VoidCallback = extern "C" fn();
 pub type SizeCallback = extern "C" fn(c_int, c_int);
 pub type MessageCallback = extern "C" fn(*const c_char);
 pub type NotificationCallback = extern "C" fn(*const c_char);
+/// Called with the id of the tray menu entry that was chosen, or "default" for a click on the icon.
+pub type TrayCallback = extern "C" fn(*const c_char);
+/// Called when a registered global hot key is pressed.
+pub type HotkeyCallback = extern "C" fn();
 pub type PopupCallback =
     extern "C" fn(*const c_char, *const c_char, c_int, c_int, c_int, c_int) -> u8;
 pub type Action = extern "C" fn();
@@ -233,6 +237,11 @@ mod platform {
         static NOTIFICATION_APP_ID: RefCell<Option<String>> = const { RefCell::new(None) };
         static NOTIFICATION_ICON: RefCell<Option<String>> = const { RefCell::new(None) };
         static NOTIFICATION_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+
+        /// The status icon and its menu, kept alive while the icon is shown.
+        static TRAY: RefCell<Option<(glib::Object, gtk::Menu)>> = const { RefCell::new(None) };
+
+
     }
 
     fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
@@ -255,6 +264,11 @@ mod platform {
         if gtk::init().is_err() {
             return false;
         }
+
+        if let Ok(mut slot) = GTK_THREAD.lock() {
+            *slot = Some(std::thread::current().id());
+        }
+
 
         // The window setting applies until the managed side configures notifications.
         NOTIFICATION_ENABLED.with(|slot| slot.set(params.notifications_enabled != 0));
@@ -478,6 +492,10 @@ mod platform {
                 title,
             })
         });
+
+        // A tray icon requested while the app was starting can be built now that the toolkit is
+        // up and this thread owns it.
+        build_pending_tray();
 
         true
     }
@@ -753,6 +771,231 @@ mod platform {
 
     pub fn shortcut_app_id(_link: &str) -> Option<String> {
         None
+    }
+
+    /// Adds the notification-area icon through GTK's status icon, which the toolkit still exposes
+    /// in C even though its own bindings dropped it. The menu is "id=label" per line, with "-" for
+    /// a separator.
+    pub fn set_tray_icon(
+        tooltip: &str,
+        icon_file: &str,
+        menu: &str,
+        callback: Option<TrayCallback>,
+    ) -> bool {
+        let Some(callback) = callback else {
+            return false;
+        };
+
+        if let Ok(mut slot) = TRAY_REQUEST.lock() {
+            *slot = Some(TrayRequest {
+                tooltip: tooltip.to_string(),
+                icon_file: icon_file.to_string(),
+                menu: menu.to_string(),
+                callback,
+            });
+        }
+
+        // A status icon is a GTK object, so it is built on the thread that owns the toolkit. An app
+        // can ask for one while it is still starting, before that thread exists; the request then
+        // waits for the window and is built as it is created.
+        if on_gtk_thread() {
+            build_pending_tray();
+        } else if gtk_thread_known() {
+            glib::MainContext::default().invoke(build_pending_tray);
+        }
+
+        true
+    }
+
+    pub fn remove_tray_icon() {
+        if let Ok(mut slot) = TRAY_REQUEST.lock() {
+            *slot = None;
+        }
+
+        if on_gtk_thread() {
+            hide_tray();
+        } else if gtk_thread_known() {
+            glib::MainContext::default().invoke(hide_tray);
+        }
+    }
+
+    struct TrayRequest {
+        tooltip: String,
+        icon_file: String,
+        menu: String,
+        callback: TrayCallback,
+    }
+
+    /// A tray request from any thread, built once the toolkit is up.
+    static TRAY_REQUEST: std::sync::Mutex<Option<TrayRequest>> = std::sync::Mutex::new(None);
+
+    /// The thread GTK was initialised on, which is the only one allowed to build widgets.
+    static GTK_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+
+    fn gtk_thread_known() -> bool {
+        GTK_THREAD.lock().ok().and_then(|slot| *slot).is_some()
+    }
+
+    fn on_gtk_thread() -> bool {
+        GTK_THREAD
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|id| id == std::thread::current().id())
+    }
+
+    /// Builds whatever tray request is waiting; called as the window is created, and whenever a
+    /// later request arrives on the toolkit's thread.
+    fn build_pending_tray() {
+        let Some(request) = TRAY_REQUEST.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+
+        let _ = build_tray(
+            &request.tooltip,
+            &request.icon_file,
+            &request.menu,
+            request.callback,
+        );
+    }
+
+    fn hide_tray() {
+        TRAY.with(|slot| {
+            if let Some((icon, _menu)) = slot.borrow_mut().take() {
+                let raw = icon.as_ptr() as *mut gtk::ffi::GtkStatusIcon;
+
+                // SAFETY: the object is a status icon, and this only hides it.
+                unsafe { gtk::ffi::gtk_status_icon_set_visible(raw, 0) };
+            }
+        });
+    }
+
+    fn build_tray(tooltip: &str, icon_file: &str, menu: &str, callback: TrayCallback) -> bool {
+        use glib::object::ObjectExt;
+        use glib::translate::FromGlibPtrFull;
+
+        hide_tray();
+
+        // SAFETY: GTK constructs the icon on its own thread and hands over one reference.
+        let raw = unsafe {
+            if icon_file.is_empty() {
+                gtk::ffi::gtk_status_icon_new()
+            } else {
+                match CString::new(icon_file) {
+                    Ok(path) => gtk::ffi::gtk_status_icon_new_from_file(path.as_ptr()),
+                    Err(_) => return false,
+                }
+            }
+        };
+
+        if raw.is_null() {
+            return false;
+        }
+
+        let icon: glib::Object =
+            unsafe { glib::Object::from_glib_full(raw as *mut glib::gobject_ffi::GObject) };
+
+        if let Ok(text) = CString::new(tooltip) {
+            // SAFETY: the string lives for the call; GTK copies it.
+            unsafe { gtk::ffi::gtk_status_icon_set_tooltip_text(raw, text.as_ptr()) };
+        }
+
+        let menu_widget = gtk::Menu::new();
+
+        for entry in parse_menu(menu) {
+            if entry.separator {
+                menu_widget.append(&gtk::SeparatorMenuItem::new());
+                continue;
+            }
+
+            let item = gtk::MenuItem::with_label(&entry.label);
+            let id = entry.id;
+
+            item.connect_activate(move |_| notify(callback, &id));
+            menu_widget.append(&item);
+        }
+
+        icon.connect_local("activate", false, move |_| {
+            notify(callback, "default");
+            None
+        });
+
+        {
+            let menu_for_click = menu_widget.clone();
+
+            icon.connect_local("popup-menu", false, move |values| {
+                let button = values
+                    .get(1)
+                    .and_then(|value| value.get::<u32>().ok())
+                    .unwrap_or(0);
+                let time = values
+                    .get(2)
+                    .and_then(|value| value.get::<u32>().ok())
+                    .unwrap_or(0);
+
+                menu_for_click.show_all();
+                menu_for_click.popup_easy(button, time);
+
+                None
+            });
+        }
+
+        // SAFETY: the same object created above.
+        unsafe { gtk::ffi::gtk_status_icon_set_visible(raw, 1) };
+
+        TRAY.with(|slot| *slot.borrow_mut() = Some((icon, menu_widget)));
+
+        true
+    }
+
+    /// Global hot keys are a desktop-wide grab, which Wayland does not offer and X11 only through
+    /// the Xlib the toolkit hides. The managed side reports the combination as unavailable.
+    pub fn register_hotkey(_id: c_int, _combination: &str, _callback: HotkeyCallback) -> bool {
+        false
+    }
+
+    pub fn unregister_hotkey(_id: c_int) {}
+
+    fn notify(callback: TrayCallback, id: &str) {
+        if let Ok(text) = CString::new(id) {
+            callback(text.as_ptr());
+        }
+    }
+
+    fn parse_menu(menu: &str) -> Vec<MenuEntry> {
+        menu.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let line = line.trim();
+
+                if line == "-" {
+                    return MenuEntry {
+                        id: String::new(),
+                        label: String::new(),
+                        separator: true,
+                    };
+                }
+
+                match line.split_once('=') {
+                    Some((id, label)) => MenuEntry {
+                        id: id.trim().to_string(),
+                        label: label.trim().to_string(),
+                        separator: false,
+                    },
+                    None => MenuEntry {
+                        id: line.to_string(),
+                        label: line.to_string(),
+                        separator: false,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    struct MenuEntry {
+        id: String,
+        label: String,
+        separator: bool,
     }
 
     pub fn clear_browser_autofill() {

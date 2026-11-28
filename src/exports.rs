@@ -139,6 +139,23 @@ mod unsupported {
         None
     }
 
+    pub fn set_tray_icon(
+        _tooltip: &str,
+        _icon_file: &str,
+        _menu: &str,
+        _callback: Option<TrayCallback>,
+    ) -> bool {
+        false
+    }
+
+    pub fn remove_tray_icon() {}
+
+    pub fn register_hotkey(_id: c_int, _combination: &str, _callback: HotkeyCallback) -> bool {
+        false
+    }
+
+    pub fn unregister_hotkey(_id: c_int) {}
+
     pub fn set_closing_callback(_callback: Option<ClosingCallback>) {}
     pub fn set_focus_in_callback(_callback: Option<VoidCallback>) {}
     pub fn set_focus_out_callback(_callback: Option<VoidCallback>) {}
@@ -527,6 +544,49 @@ pub extern "C" fn Photino_ShowNotificationEx(
         &string(attribution),
         callback,
     ))
+}
+
+/// Adds or replaces the notification-area icon. The menu is one "id=label" per line, with a line
+/// that is just "-" for a separator. Returns 1 when the icon exists.
+#[no_mangle]
+pub extern "C" fn Photino_SetTrayIcon(
+    _instance: *mut c_void,
+    tooltip: *const c_char,
+    icon_file: *const c_char,
+    menu: *const c_char,
+    callback: Option<TrayCallback>,
+) -> u8 {
+    u8::from(host::set_tray_icon(
+        &string(tooltip),
+        &string(icon_file),
+        &string(menu),
+        callback,
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_RemoveTrayIcon(_instance: *mut c_void) {
+    host::remove_tray_icon();
+}
+
+/// Registers a global key combination; the callback runs whenever it is pressed. Returns 1 when the
+/// platform accepted it.
+#[no_mangle]
+pub extern "C" fn Photino_RegisterHotkey(
+    _instance: *mut c_void,
+    id: c_int,
+    combination: *const c_char,
+    callback: Option<HotkeyCallback>,
+) -> u8 {
+    match callback {
+        Some(callback) => u8::from(host::register_hotkey(id, &string(combination), callback)),
+        None => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_UnregisterHotkey(_instance: *mut c_void, id: c_int) {
+    host::unregister_hotkey(id);
 }
 
 /// Writes a shell link. Returns 1 when it was written; the platforms without `.lnk` return 0.
