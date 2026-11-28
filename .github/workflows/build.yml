@@ -1,0 +1,31 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: GTK and WebKitGTK development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libjavascriptcoregtk-4.1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Name the library the way Photino.NET loads it
+        run: cp target/release/libphotino_native.so Photino.Native.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Photino.Native-linux-x64
+          path: Photino.Native.so

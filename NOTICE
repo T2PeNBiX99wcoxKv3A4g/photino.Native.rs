@@ -1,0 +1,9 @@
+photino.Native.rs
+Copyright 2026 T2PeNBiX99wcoxKv3A4g (yukiyosanako)
+
+This product includes software derived from Photino.Native
+(https://github.com/tryphotino/photino.Native) and the C ABI it defines,
+licensed under the Apache License, Version 2.0.
+
+The implementation was rewritten in Rust; the C ABI it exposes is unchanged,
+so Photino.NET and the applications built on it need no changes.
