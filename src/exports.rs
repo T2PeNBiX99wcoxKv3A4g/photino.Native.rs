@@ -29,6 +29,8 @@ mod unsupported {
         0
     }
 
+    pub fn set_resource_handler(_handler: Option<ResourceRequestCallback>) {}
+
     pub fn destroy() {}
     pub fn run() {}
     pub fn navigate_to_url(_url: &str) {}
@@ -235,7 +237,11 @@ pub extern "C" fn Photino_ctor(params: *mut PhotinoInitParams) -> *mut c_void {
         return ptr::null_mut();
     }
 
-    host::register_schemes(&params.custom_scheme_names, params.custom_scheme_handler);
+    // The schemes and the handler that answers them belong to the window just created.
+    {
+        let _scope = host::scope(id as usize as *mut c_void);
+        host::register_schemes(&params.custom_scheme_names, params.custom_scheme_handler);
+    }
 
     // The window's id, which the managed side holds as its native instance. It starts at 1, so the
     // managed side's "has the window been created yet" test on a null pointer keeps working, and
@@ -877,13 +883,16 @@ pub extern "C" fn Photino_AddCustomSchemeName(instance: *mut c_void, _scheme: *c
     let _scope = host::scope(instance);
 }
 
-/// Sets the process-wide handler for every custom scheme. Photino.NET calls this before the window
-/// is created, which is the only moment a scheme can still be registered on Windows.
+/// Sets the handler that answers one window's custom-scheme requests. Photino.NET calls this before
+/// that window is created, and the scheme requests its page makes come back to it.
 #[no_mangle]
-pub extern "C" fn Photino_SetResourceHandler(handler: Option<ResourceRequestCallback>) {
-    if let Ok(mut slot) = RESOURCE_HANDLER.lock() {
-        *slot = handler;
-    }
+pub extern "C" fn Photino_SetResourceHandler(
+    instance: *mut c_void,
+    handler: Option<ResourceRequestCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_resource_handler(handler);
 }
 
 #[no_mangle]

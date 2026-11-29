@@ -180,8 +180,17 @@ impl MessageHandler {
     }
 }
 
-/// The handler the constructor carried, for callers that have not switched to the process-wide one.
+/// The handler the constructor carried, for callers that have not switched to
+/// `Photino_SetResourceHandler`. This backend has one window, so one slot holds its handlers.
 static LEGACY_RESOURCE: Mutex<Option<ResourceCallback>> = Mutex::new(None);
+static RICH_RESOURCE: Mutex<Option<ResourceRequestCallback>> = Mutex::new(None);
+
+/// Stores the handler that answers the active window's scheme requests.
+pub fn set_resource_handler(handler: Option<ResourceRequestCallback>) {
+    if let Ok(mut slot) = RICH_RESOURCE.lock() {
+        *slot = handler;
+    }
+}
 
 thread_local! {
     static SCHEME_HANDLERS: RefCell<Vec<Retained<SchemeHandler>>> = const { RefCell::new(Vec::new()) };
@@ -266,7 +275,9 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
         )
     };
 
-    let Some(rich) = resource_handler() else {
+    let rich = RICH_RESOURCE.lock().ok().and_then(|slot| *slot);
+
+    let Some(rich) = rich else {
         let legacy = LEGACY_RESOURCE.lock().ok().and_then(|slot| *slot);
 
         let answer = match legacy {
@@ -1507,9 +1518,14 @@ pub fn monitors(callback: MonitorsCallback) {
     }
 }
 
-pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {
+pub fn register_schemes(_names: &[*const c_char; 16], handler: Option<ResourceCallback>) {
     // The schemes were registered on the web view's configuration in create(): WebKit does not let
-    // a scheme be added to a view that already exists.
+    // a scheme be added to a view that already exists. The handler belongs to this window.
+    if let Some(handler) = handler {
+        if let Ok(mut slot) = LEGACY_RESOURCE.lock() {
+            *slot = Some(handler);
+        }
+    }
 }
 
 fn file_types(filters: &[*const c_char]) -> Option<Retained<NSArray<NSString>>> {

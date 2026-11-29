@@ -159,15 +159,8 @@ pub unsafe fn free_answer(answer: *mut WebResourceResponse, free: unsafe fn(*mut
     free(answer.cast());
 }
 
-/// The handler set with `Photino_SetResourceHandler`, if any. Used in preference to the per-window
-/// `custom_scheme_handler` the constructor carries.
-pub static RESOURCE_HANDLER: std::sync::Mutex<Option<ResourceRequestCallback>> =
-    std::sync::Mutex::new(None);
-
-pub fn resource_handler() -> Option<ResourceRequestCallback> {
-    RESOURCE_HANDLER.lock().ok().and_then(|slot| *slot)
-}
-
+/// The handler set with `Photino_SetResourceHandler`, per window: a scheme request is answered by
+/// the window whose page asked, and the constructor's legacy handler is the fallback.
 #[repr(C)]
 pub struct PhotinoInitParams {
     pub start_string: *const c_char,
@@ -318,6 +311,10 @@ mod platform {
         pub window: gtk::Window,
         pub view: webkit2gtk::WebView,
         pub title: String,
+        /// The handler that answers this window's scheme requests; the constructor's handler is the
+        /// fallback while none has been set.
+        pub resource_handler: Option<ResourceRequestCallback>,
+        pub legacy_handler: Option<ResourceCallback>,
         /// The maximized and minimized state the last change reported.
         pub state: (bool, bool),
         /// Whether the web view may open its own context menu.
@@ -417,6 +414,28 @@ mod platform {
     fn with_mut<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
         let id = active()?;
         WINDOWS.with(|slot| slot.borrow_mut().get_mut(&id).map(work))
+    }
+
+    /// The window whose page made a scheme request, found through the web view that asked.
+    fn id_of_view(view: &webkit2gtk::WebView) -> Option<u64> {
+        use glib::translate::ToGlibPtr;
+
+        let asked = ToGlibPtr::<*mut webkit2gtk::ffi::WebKitWebView>::to_glib_none(view).0;
+
+        WINDOWS.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|(_, window)| {
+                    ToGlibPtr::<*mut webkit2gtk::ffi::WebKitWebView>::to_glib_none(&window.view).0
+                        == asked
+                })
+                .map(|(id, _)| *id)
+        })
+    }
+
+    /// Stores the handler that answers the active window's scheme requests.
+    pub fn set_resource_handler(handler: Option<ResourceRequestCallback>) {
+        with_mut(|window| window.resource_handler = handler);
     }
 
     fn callbacks() -> Callbacks {
@@ -828,6 +847,8 @@ mod platform {
                     window,
                     view,
                     title,
+                    resource_handler: None,
+                    legacy_handler: params.custom_scheme_handler,
                     state: (params.maximized != 0, params.minimized != 0),
                     context_menu,
                     minimum,
@@ -1593,7 +1614,9 @@ mod platform {
     fn sanitize_id(value: &str) -> String {
         value
             .chars()
-            .filter(|character| character.is_ascii_alphanumeric() || *character == '-' || *character == '_')
+            .filter(|character| {
+                character.is_ascii_alphanumeric() || *character == '-' || *character == '_'
+            })
             .flat_map(|character| character.to_lowercase())
             .collect()
     }
@@ -1653,7 +1676,11 @@ mod platform {
                     return Some(IndicatorApi {
                         new: std::mem::transmute::<
                             *mut c_void,
-                            unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_void,
+                            unsafe extern "C" fn(
+                                *const c_char,
+                                *const c_char,
+                                c_int,
+                            ) -> *mut c_void,
                         >(new),
                         set_status: std::mem::transmute::<
                             *mut c_void,
@@ -2157,25 +2184,39 @@ mod platform {
         });
     }
 
-    /// Registers the caller's schemes with WebKit, answering through the same managed callback.
-    /// Serves every registered scheme: requests come from the page, answers come from managed code.
+    /// Registers the caller's schemes with WebKit, answering through the window that asked.
+    ///
+    /// Every window shares one web context, so a scheme is registered once; the handler is looked up
+    /// per request from the web view that made it.
     pub fn register_schemes(names: &[*const c_char; 16], handler: Option<ResourceCallback>) {
         use webkit2gtk::URISchemeRequestExt;
+
+        // The constructor's handler belongs to this window, and the shared scheme looks it up again.
+        if let Some(handler) = handler {
+            with_mut(|window| window.legacy_handler = Some(handler));
+        }
 
         let context = webkit2gtk::WebContext::default().expect("default web context");
 
         for name in names.iter().filter(|name| !name.is_null()) {
             let scheme = text(*name).unwrap_or_default();
 
-            // Every window shares one web context, so the scheme is only registered the first time;
-            // the handler it carries serves all of them.
             if !REGISTERED.with(|slot| slot.borrow_mut().insert(scheme.clone())) {
                 continue;
             }
 
             context.register_uri_scheme(&scheme, move |request| {
-                let Some(legacy) = handler else {
-                    return;
+                let (rich, legacy) = match request.web_view().as_ref().and_then(id_of_view) {
+                    Some(id) => WINDOWS.with(|slot| {
+                        let windows = slot.borrow();
+                        let window = windows.get(&id);
+
+                        (
+                            window.and_then(|window| window.resource_handler),
+                            window.and_then(|window| window.legacy_handler),
+                        )
+                    }),
+                    None => (None, None),
                 };
 
                 let uri = request.uri().unwrap_or_default();
@@ -2211,10 +2252,10 @@ mod platform {
                 let uri_c = CString::new(uri.as_bytes()).unwrap_or_default();
                 let method_c = CString::new(method.as_bytes()).unwrap_or_default();
 
-                let Some(rich) = resource_handler() else {
+                let Some(rich) = rich else {
                     // The managed side reads its arguments during the call only.
-                    let answer = legacy(uri_c.as_ptr(), ptr::null());
-                    finish_scheme(&request, answer);
+                    let answer = legacy.map(|legacy| legacy(uri_c.as_ptr(), ptr::null()));
+                    finish_scheme(&request, answer.unwrap_or(ptr::null_mut()));
                     return;
                 };
 

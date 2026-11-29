@@ -34,6 +34,10 @@ pub struct Window {
     pub webview: Option<ICoreWebView2>,
     pub controller: Option<ICoreWebView2Controller>,
     pub title: String,
+    /// The handler that answers this window's scheme requests; the constructor's handler is the
+    /// fallback while none has been set.
+    pub resource_handler: Option<ResourceRequestCallback>,
+    pub legacy_handler: Option<ResourceCallback>,
     pub minimum: (c_int, c_int),
     pub maximum: (c_int, c_int),
     /// The AppUserModelID toasts are attributed to: the constructor's id, or the window title.
@@ -565,12 +569,6 @@ unsafe impl Sync for WaitingSlot {}
 
 static WAITING: Mutex<Option<WaitingSlot>> = Mutex::new(None);
 
-/// The handler the constructor carried, for callers that have not switched to
-/// `Photino_SetResourceHandler`.
-struct LegacySlot(Option<ResourceCallback>);
-
-static LEGACY_HANDLER: Mutex<LegacySlot> = Mutex::new(LegacySlot(None));
-
 /// Starts the browser process. Called before the window is created, so that work overlaps with it.
 fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<String>) {
     mark("environment requested");
@@ -919,6 +917,7 @@ fn reason_phrase(status: i32) -> &'static str {
 
 /// Answers one scheme request from managed code and hands the result back to WebView2.
 fn serve_resource(
+    id: Option<u64>,
     environment: &ICoreWebView2Environment,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
 ) {
@@ -996,15 +995,26 @@ fn serve_resource(
             }
         }
 
-        let installed = resource_handler();
+        // The request belongs to the window whose page asked, not to whichever window exists.
+        let (handler, legacy) = match id {
+            Some(id) => {
+                let windows = WINDOWS.lock().ok();
+                let windows = windows.as_ref().and_then(|slot| slot.as_ref());
+
+                match windows.and_then(|windows| windows.get(&id)) {
+                    Some(window) => (window.0.resource_handler, window.0.legacy_handler),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+
         trace(&format!(
             "resource handler installed: {}",
-            installed.is_some()
+            handler.is_some() || legacy.is_some()
         ));
 
-        let Some(handler) = resource_handler() else {
-            let legacy = LEGACY_HANDLER.lock().ok().and_then(|slot| slot.0);
-
+        let Some(handler) = handler else {
             let Some(legacy) = legacy else {
                 return;
             };
@@ -1156,7 +1166,7 @@ fn create_controller(
                             let _scope = id.map(scope_id);
 
                             if let Some(args) = args {
-                                serve_resource(&served, &args);
+                                serve_resource(id, &served, &args);
                             }
 
                             Ok(())
@@ -1295,10 +1305,6 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
         // The browser process takes the longest, so it is started before the window is built and
         // its startup overlaps with the window's. The controller is attached once both are ready.
-        if let Ok(mut slot) = LEGACY_HANDLER.lock() {
-            slot.0 = params.custom_scheme_handler;
-        }
-
         request_environment(
             text(params.temporary_files_path).unwrap_or_default(),
             text(params.browser_control_init_parameters),
@@ -1374,6 +1380,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     webview: None,
                     controller: None,
                     title,
+                    resource_handler: None,
+                    legacy_handler: params.custom_scheme_handler,
                     minimum: (params.min_width, params.min_height),
                     maximum: (params.max_width, params.max_height),
                     app_id,
@@ -2224,10 +2232,18 @@ pub fn monitors(callback: MonitorsCallback) {
     }
 }
 
-pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {
+pub fn register_schemes(_names: &[*const c_char; 16], handler: Option<ResourceCallback>) {
     // Windows registers every scheme when the environment is created, which create() does from the
     // same list in the constructor. WebView2 cannot add a scheme to a live environment, so a name
-    // that only arrives here cannot be honoured.
+    // that only arrives here cannot be honoured; the handler it carries belongs to this window.
+    if let Some(handler) = handler {
+        with_mut(|window| window.legacy_handler = Some(handler));
+    }
+}
+
+/// Stores the handler that answers the active window's scheme requests.
+pub fn set_resource_handler(handler: Option<ResourceRequestCallback>) {
+    with_mut(|window| window.resource_handler = handler);
 }
 
 #[path = "windows/dialogs.rs"]
