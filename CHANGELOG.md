@@ -1,0 +1,97 @@
+# Changelog
+
+## [0.1.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.1.0..v0.1.1) - 2026-11-29
+
+### ⚙️ Miscellaneous Tasks
+
+- Release from the shared presets - ([566caaa](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/566caaa6ebf7ffd642233e4616ae868a007ecc2b))
+
+### Build
+
+- Take build-and-copy from the release instead of a local build - ([cff074d](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/cff074d779d9e7efbdb6e5531f8e3b684ced6f95))
+
+
+## [0.1.0] - 2026-11-29
+
+### ⛰️  Features
+
+- *(linux)* Show the tray through the desktop's StatusNotifierItem host - ([6de0e86](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/6de0e86f005879fc67176f1832a2d4a74afec833))
+- *(macos)* Give every window its own state - ([ce73f46](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ce73f4608626c4f591874524f4151ccc8cb063e5))
+- *(macos)* Answer the app's schemes with WKURLSchemeHandler - ([60e12df](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/60e12dff2d5ef5af0cad9cb6c51f3f7e1ce3fe26))
+- *(macos)* An AppKit and WKWebView backend - ([ac8a118](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ac8a1183723785ff6937678e9d65d9ccbc85dfc1))
+- *(windows)* Release the browser behind a live window, and attach it again - ([8b2141a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/8b2141a8de9a20cb39d30d619d782885e01017f4))
+- *(windows)* Toast notifications, and split the backend into modules - ([54d96c3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/54d96c35faa48974940da9589a2bdb3c612979ca))
+- *(windows)* Serve custom schemes from managed code, and fix the closing flag - ([0f1d543](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0f1d543484826679520ba642c1686301c161c96c))
+- *(windows)* A working WebView2 backend - ([ad8c8f7](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ad8c8f7ed49e6ad6a65115a5559595eea76db99c))
+- Grant page permission requests, and change that on a live window - ([4e06ed3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/4e06ed35aa8cac61cc925ef2469fc3276ce8988a))
+- Suspend a page while its window is out of sight - ([4bca811](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/4bca811312b6ec47d9126e78df0545fafb4a558b))
+- Per-window profiles, browser startup and prewarm - ([fd3ff98](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/fd3ff983250af563f0dc5bc824c81a126eb25b17))
+- Answer a scheme request from the window that asked - ([c7760c5](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/c7760c5a92f405d0eac457ad4b97abd1a6b585f5))
+- Let a process own several windows - ([2845bfe](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/2845bfe1c282d2847e40863bfabb3fa3ba53a879))
+- Finish the remaining platform gaps - ([b9a4433](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b9a443316a08ebaacce140bb77c8b7357080a1da))
+- Scheme answers can arrive later, and files stream from disk - ([e8b3c14](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/e8b3c1464924800bb34770246876ed71d97fc814))
+- Hot keys on Linux and the tray on macOS - ([8584e9b](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/8584e9b33536faca58f0e2125c405d33ab13e8d9))
+- Tray icon and global hot keys - ([73103e3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/73103e3c799bb4b4321ae047bf8c5fc9e422bb7a))
+- Notifications no longer need a window - ([b6da5b6](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b6da5b62db53188e30037baf2797e0851e72330c))
+- Notifications with an action, and shell links - ([1b9c93d](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1b9c93d957b55953fce44a7305e39e3b1b568b97))
+- Resize from a web-drawn edge, and finish the empty exports - ([84da3a2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/84da3a2b9dadf6c477b5d2de0c3bd255e0262f67))
+- Hand the native window handle to the managed side - ([534a38a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/534a38aa4a4c0c311e5e0a9c95753f0cd859b05f))
+
+### 🐛 Bug Fixes
+
+- *(build)* Read the sh config argument instead of ignoring it - ([1998cd4](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1998cd4be30c2762526454014000c396b982c235))
+- *(build)* Resolve targets from the repository, and skip by hash everywhere - ([a256951](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/a256951db334ce912facebd9f06796e05b78b128))
+- *(macos)* Hand work to the main queue with dispatch2 - ([94512dd](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/94512ddeec573962b2db4e2481df8746a8985eef))
+- *(scheme)* Send real CRLF headers and include Linux request headers - ([97bb72a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/97bb72a32f3f45522e30fc5d9387cd2bb585b644))
+- *(windows)* Keep one waiter per invoke, and serve schemes on Linux too - ([30d7894](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/30d78941fc6c65d5b9645a063b7bc968b831be97))
+- Release per-window state when a window closes - ([5715099](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/57150998965629b30a8dfa236bb415df06215f48))
+- Drop a hot key that was still waiting for the window - ([2462b31](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/2462b31cc2f054538d4e4045caa82eefeea36017))
+- Make full screen, size limits and browser flags work - ([46b2fef](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/46b2fef9be304518c5c3b2bb56898491f3a9f0fa))
+- The unsafe the review found, and the leaks around it - ([b729f2a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b729f2a09eae6f65fee3cbc9eaaf334dd42cb162))
+
+### 🚜 Refactor
+
+- Split the platform backends into one file per concern - ([10b8e97](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/10b8e979f2dc4768ed95529628a5f169f52af932))
+
+### 📚 Documentation
+
+- Note the browser release API and what it costs - ([047ba17](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/047ba178be1e2156739602b47cfcd57c4b947451))
+- Say why the window needs an STA thread on Windows - ([a339abc](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/a339abc291d6b01dca9b195328a0d93d917c30ef))
+- Toasts and schemes are done on Windows and macOS - ([757da65](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/757da652de726bdf389b211adee041ea07cdb727))
+- Record what the startup overlaps bought - ([c2d9227](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/c2d92270a8e9b7f8c75ea97cf6ad34cce9c5a575))
+- Note the window handle in the platform table - ([0aceff4](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0aceff41b6e95e9b4862ea206ee66f3c0ecf9389))
+
+### ⚡ Performance
+
+- *(windows)* Ask the browser for less memory while the page is suspended - ([6d401e6](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/6d401e6b603e0180c7856034b64326d5ef8ee643))
+- *(windows)* Reuse WebView2 environments and resolve windows from the handle - ([8300359](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/83003593205be684c153ccadd229a6ff5ef3a935))
+- *(windows)* Start the browser before the window and show the window last - ([f2eab6a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/f2eab6ab96932c5c9603e8602bcdfc3d265618f4))
+
+### ⚙️ Miscellaneous Tasks
+
+- Mark late scheme registration deprecated - ([c884971](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/c884971bab5f0a5e814b5a9d6e2ed0d8d887b697))
+- Dependabot for the crate and the workflows, with auto-merge - ([edab6dc](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/edab6dc575827f7ec7f9ead50dea7a1c1cef92ae))
+- Apply rustfmt to native sources - ([2fb5c85](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/2fb5c856048a53745f34c93e0fcab48e15afdfef))
+- Ignore the scratch a host leaves in the checkout - ([41ed0de](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/41ed0de17e9c605f1fcddc655f58efb665885050))
+- Move the actions to their current major versions - ([eeb0a4d](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/eeb0a4d3cbc5d904ea925bb552fee79826f2ca49))
+
+### Build
+
+- Distribute every platform's library, not only this host's - ([ded0a5e](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ded0a5ec1be99895991caec778bd29ef7c9ee7fd))
+- Add build-and-copy for the native library - ([ebb879a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ebb879a2f20255113a976977db989635d3117357))
+- Add the manifest the first commit lost - ([0fe6706](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0fe6706efb125c3bd34119b5a3d896aa9b025a09))
+
+### Wip
+
+- *(windows)* Release the window lock before waiting for the UI thread - ([6b6070a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/6b6070a2a675508ecfaeee027a8d34942ac353a3))
+- *(windows)* Share the window between threads and speak UTF-16 to the managed side - ([2ba8062](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/2ba80628bbcc1ea6683d855a05e2e47c49325aa2))
+- *(windows)* Trace where the page's replies get stuck - ([dfceff0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/dfceff0c63075c3e6bf7818275810699026efa0a))
+- *(windows)* Make the WebView2 backend build - ([aca4126](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/aca4126cf60025f45e01e9e464f6b6ff525eb6bb))
+- *(windows)* Start the WebView2 backend - ([a6964d1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/a6964d1f93ef3da7a6ee1b69bf1d857b8ccccfff))
+
+## New Contributors ❤️
+
+* @opencode-agent[bot] made their first contribution
+* @T2PeNBiX99wcoxKv3A4g made their first contribution in [#3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/pull/3)
+
+<!-- generated by git-cliff -->
