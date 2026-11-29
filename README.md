@@ -199,6 +199,13 @@ cp target/release/libphotino_native.dylib Photino.Native.dylib
 
 The result replaces the `Photino.Native` library that `Photino.NET` loads.
 
+A push to `main` releases instead of just building: the version in `Cargo.toml` is bumped from the
+commits since the last tag, `CHANGELOG.md` is regenerated, `Cargo.lock` follows the bumped version,
+and the three libraries are attached to the GitHub release. Both halves are the shared
+`Release-Workflows` presets (`rust_cdylib_release.yml`, which chains `version_change.yml`,
+`rust_cdylib_build.yml` and `create_release.yml`), so a pull request builds the same three
+libraries through `rust_cdylib_build.yml` without touching the version.
+
 ## Build and copy
 
 `build-and-copy.ps1` and `build-and-copy.sh` do the build and put the library into the projects
