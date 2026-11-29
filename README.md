@@ -40,6 +40,7 @@ changing any default. They are Windows-only and must be set before the window is
 | Notifications, and the click an action reports | done | done | done, bundled apps |
 | Maximized/minimized/restored callbacks | done | done | done |
 | Granting a page's permission requests, and changing that live | done | done | done |
+| Releasing the browser of a hidden window, and attaching it again | n/a | done | n/a |
 | Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
 | Clearing the browser's autofill data | n/a | done | n/a |
 | Shell links (`CreateShortcut`, `ReadTarget`, `ReadAppUserModelId`) | n/a | done | n/a |
@@ -61,6 +62,15 @@ COM control and refuses to start elsewhere, and the backend reports the failed
 `CoInitializeEx`/environment creation in the trace log. A GUI framework already puts its UI thread
 in an STA; a console host has to mark its entry point `[STAThread]`, since a .NET console's main
 thread is MTA by default.
+
+`Photino_ReleaseBrowser` is for the window an app keeps hidden for a long time. Suspending the page
+freezes it but keeps the browser processes, which are most of its memory; releasing closes the
+controller, forgets the page and, when no other window is attached, drops the environment that holds
+the browser alive. The window, its message loop and its callbacks stay; `Photino_AttachBrowser`
+builds the browser again and loads the constructor's start URL or string. Measured on a 520x340
+window with a small page: the process tree (6 processes, ~330 MB working set) is gone within about a
+second of the release, and the page reports ready again 381-551 ms after the attach, which is what a
+cold start of the same page costs. Neither call happens on its own.
 
 Full screen is a real full-screen window on every platform: Windows swaps a borderless
 `WS_POPUP` over the monitor instead of only maximizing, and `FullScreen` reads the live state
