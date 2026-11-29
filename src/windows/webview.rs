@@ -5,8 +5,9 @@ use super::*;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Profile2, ICoreWebView2_13,
-    ICoreWebView2_3, COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+    ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::{ClearBrowsingDataCompletedHandler, TrySuspendCompletedHandler};
 use windows::core::Interface;
@@ -42,11 +43,16 @@ pub fn set_page_suspended(suspended: bool) -> u8 {
     let Some(webview) = webview() else {
         return 0;
     };
-    let Ok(webview) = webview.cast::<ICoreWebView2_3>() else {
+
+    let Ok(suspender) = webview.cast::<ICoreWebView2_3>() else {
         return 0;
     };
 
     if suspended {
+        // The frozen page is not coming back soon, so the browser is also told to give back the
+        // memory it can rebuild: caches, discarded images and the like.
+        set_memory_target(&webview, true);
+
         // WebView2 only suspends a web view that is not visible; a hidden window does not tell it.
         // SAFETY: the controller is alive for the call.
         let _ = unsafe { controller.SetIsVisible(false) };
@@ -54,10 +60,11 @@ pub fn set_page_suspended(suspended: bool) -> u8 {
         let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
 
         // SAFETY: the web view is alive for the call; WebView2 keeps the handler until it answers.
-        match unsafe { webview.TrySuspend(&handler) } {
+        match unsafe { suspender.TrySuspend(&handler) } {
             Ok(()) => 1,
             Err(_) => {
                 // Nothing was suspended, so the view has to stay visible for the next show.
+                set_memory_target(&webview, false);
                 // SAFETY: same as above.
                 let _ = unsafe { controller.SetIsVisible(true) };
                 0
@@ -65,10 +72,30 @@ pub fn set_page_suspended(suspended: bool) -> u8 {
         }
     } else {
         // SAFETY: same as above.
-        let resumed = unsafe { webview.Resume().is_ok() };
+        let resumed = unsafe { suspender.Resume().is_ok() };
+        set_memory_target(&webview, false);
         // SAFETY: same as above.
         let _ = unsafe { controller.SetIsVisible(true) };
         u8::from(resumed)
+    }
+}
+
+/// Tells the browser how hard to hold on to memory. The target level arrived with WebView2 1.0.1901,
+/// so a runtime older than that keeps its own policy and the call is simply skipped.
+fn set_memory_target(webview: &ICoreWebView2, low: bool) {
+    let Ok(webview) = webview.cast::<ICoreWebView2_19>() else {
+        return;
+    };
+
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+
+    // SAFETY: the caller keeps the web view alive for this call.
+    unsafe {
+        let _ = webview.SetMemoryUsageTargetLevel(level);
     }
 }
 
