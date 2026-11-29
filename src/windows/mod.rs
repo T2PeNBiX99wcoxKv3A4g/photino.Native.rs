@@ -46,6 +46,12 @@ pub struct Window {
     /// Whether destroying this window ends the process. The window that pumps the message loop
     /// owns it; a popup or a floating button does not.
     pub owns_loop: bool,
+    /// Whether a browser is attached, so a second attach while one is on its way changes nothing.
+    pub attached: bool,
+    /// What the browser was built with, kept so a released browser can load the same page again.
+    pub config: browser::WebViewConfig,
+    /// The profile, arguments and schemes the environment was started for.
+    pub key: browser::EnvironmentKey,
 }
 
 /// One window and its WebView2 objects. Every WebView2 call is made on the thread that owns the
@@ -630,7 +636,9 @@ mod tray;
 mod webview;
 mod window;
 
-pub use browser::{create, destroy, prewarm, run, set_webview2_runtime_path};
+pub use browser::{
+    attach_browser, create, destroy, prewarm, release_browser, run, set_webview2_runtime_path,
+};
 pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file};
 pub use resources::{register_schemes, reply_resource, set_resource_handler};
 pub use webview::{

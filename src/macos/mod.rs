@@ -106,6 +106,16 @@ mod window;
 
 pub use callbacks::*;
 pub use create::*;
+
+/// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WKWebView
+/// has no equivalent switch here yet, so the calls report that nothing was released.
+pub fn release_browser() -> bool {
+    false
+}
+
+pub fn attach_browser() -> bool {
+    false
+}
 pub use dialogs::*;
 pub use notifications::*;
 pub use resources::*;

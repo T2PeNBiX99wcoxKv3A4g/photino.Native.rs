@@ -52,6 +52,23 @@ pub extern "C" fn Photino_dtor(instance: *mut c_void) {
     host::destroy();
 }
 
+/// Lets the browser behind a window go: the page, the controller and the browser processes, while
+/// the window itself stays. `Photino_AttachBrowser` builds it again and loads the same page.
+#[no_mangle]
+pub extern "C" fn Photino_ReleaseBrowser(instance: *mut c_void) -> u8 {
+    let _scope = host::scope(instance);
+
+    u8::from(host::release_browser())
+}
+
+/// Builds the browser for a window that released it, and loads its page again.
+#[no_mangle]
+pub extern "C" fn Photino_AttachBrowser(instance: *mut c_void) -> u8 {
+    let _scope = host::scope(instance);
+
+    u8::from(host::attach_browser())
+}
+
 #[no_mangle]
 pub extern "C" fn Photino_register_win32(_hinstance: *mut c_void) {
     #[cfg(windows)]

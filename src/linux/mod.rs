@@ -359,6 +359,16 @@ mod webview;
 mod window;
 
 pub use create::{create, destroy, quit, run};
+
+/// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WebKitGTK
+/// keeps one web process per context, so there is nothing to tear down here yet.
+pub fn release_browser() -> bool {
+    false
+}
+
+pub fn attach_browser() -> bool {
+    false
+}
 pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file};
 pub use notifications::{configure_notifications, show_notification, show_notification_ex};
 pub use resources::{register_schemes, reply_resource, set_resource_handler};

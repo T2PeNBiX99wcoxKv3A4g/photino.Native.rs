@@ -37,6 +37,12 @@ mod unsupported {
 
     pub fn destroy() {}
     pub fn run() {}
+    pub fn release_browser() -> bool {
+        false
+    }
+    pub fn attach_browser() -> bool {
+        false
+    }
     pub fn navigate_to_url(_url: &str) {}
     pub fn navigate_to_string(_content: &str) {}
     pub fn send_web_message(_message: &str) {}

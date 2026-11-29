@@ -40,8 +40,10 @@ fn grant_requested_permission(args: &ICoreWebView2PermissionRequestedEventArgs) 
 }
 
 /// What the controller needs from the constructor's parameters, owned so the window can be built
-/// before the browser is ready.
-struct WebViewConfig {
+/// before the browser is ready — and kept on the window, so the page can be loaded again after the
+/// browser was released.
+#[derive(Clone)]
+pub(crate) struct WebViewConfig {
     title: String,
     start_url: Option<String>,
     start_string: Option<String>,
@@ -55,7 +57,7 @@ struct WebViewConfig {
 /// browser arguments and every scheme the window needs. A second window with the same profile can
 /// reuse the environment instead of starting another browser environment.
 #[derive(Clone, PartialEq, Eq)]
-struct EnvironmentKey {
+pub(crate) struct EnvironmentKey {
     folder: String,
     arguments: Option<String>,
     schemes: Vec<String>,
@@ -465,19 +467,7 @@ fn create_controller(
 }
 
 /// Hands the window over: straight to a ready environment, or to whichever one arrives next.
-fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
-    let key = EnvironmentKey::from_params(params);
-
-    let config = WebViewConfig {
-        title: text(params.title).unwrap_or_default(),
-        start_url: text(params.start_url),
-        start_string: text(params.start_string),
-        zoom: params.zoom,
-        dev_tools: params.dev_tools_enabled != 0,
-        context_menu: params.context_menu_enabled != 0,
-        transparent: params.transparent != 0,
-    };
-
+fn attach_webview(key: EnvironmentKey, config: WebViewConfig, hwnd: HWND) {
     let environment = ENVIRONMENT.lock().ok().and_then(|slot| {
         slot.0
             .as_ref()
@@ -486,12 +476,112 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
     });
 
     if let Some(environment) = environment {
-        create_controller(&environment, hwnd, config, scheme_names(params));
+        create_controller(&environment, hwnd, config, key.schemes.clone());
     } else if let (Some(id), Ok(mut slot)) = (id_of(hwnd), WAITING.lock()) {
         slot.get_or_insert_with(|| WaitingSlot(HashMap::new()))
             .0
             .insert(id, (key, hwnd, config));
     }
+}
+
+/// Releases the browser behind the window: the page, the controller, and — when no other window
+/// still uses it — the environment and its browser processes. The window and its message loop stay,
+/// so `attach_browser` can build them again; the page is loaded from the constructor's start URL or
+/// string, which is what makes showing the window again cost a page load rather than nothing.
+pub fn release_browser() -> bool {
+    let Some((webview, controller)) = with_mut(|window| {
+        window.attached = false;
+        (window.webview.take(), window.controller.take())
+    }) else {
+        return false;
+    };
+
+    if webview.is_none() && controller.is_none() {
+        return false;
+    }
+
+    if let Some(controller) = &controller {
+        // SAFETY: the controller belongs to this window and nothing refers to it any more.
+        unsafe {
+            let _ = controller.Close();
+        }
+    }
+
+    // A request still waiting for an environment belongs to the page that is going away.
+    if let (Some(id), Ok(mut slot)) = (active(), WAITING.lock()) {
+        if let Some(waiting) = slot.as_mut() {
+            waiting.0.remove(&id);
+        }
+    }
+
+    drop((webview, controller));
+
+    // The environment is what keeps the browser processes alive, so it only stays while another
+    // window is still attached to it.
+    if !any_window_attached() {
+        if let Ok(mut slot) = ENVIRONMENT.lock() {
+            slot.0 = None;
+        }
+
+        if let Ok(mut slot) = ENVIRONMENT_PENDING.lock() {
+            *slot = None;
+        }
+    }
+
+    mark("browser released");
+    true
+}
+
+/// Builds the browser for a window whose browser was released, and loads its page again.
+pub fn attach_browser() -> bool {
+    let Some((hwnd, key, config, attached)) = with(|window| {
+        (
+            window.hwnd,
+            window.key.clone(),
+            window.config.clone(),
+            window.webview.is_some(),
+        )
+    }) else {
+        return false;
+    };
+
+    if attached {
+        return true;
+    }
+
+    // Nothing is ready for this profile any more, so the browser has to be started again; the window
+    // is then either attached to it or queued for the environment that is on its way.
+    let ready = ENVIRONMENT
+        .lock()
+        .ok()
+        .and_then(|slot| slot.0.as_ref().map(|(known, _)| known.serves(&key)))
+        .unwrap_or(false);
+    let pending = ENVIRONMENT_PENDING
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .is_some_and(|pending| pending.serves(&key));
+
+    if !ready && !pending {
+        request_environment(key.clone());
+        mark("attach: environment requested");
+    }
+
+    with_mut(|window| window.attached = true);
+    attach_webview(key, config, hwnd);
+    mark("browser attached");
+    true
+}
+
+/// The id of the window this thread is about, for the maps that are keyed by it.
+fn any_window_attached() -> bool {
+    let Ok(windows) = WINDOWS.lock() else {
+        return false;
+    };
+
+    windows
+        .as_ref()
+        .is_some_and(|windows| windows.values().any(|shared| shared.0.webview.is_some()))
 }
 
 pub fn create(params: &PhotinoInitParams) -> u64 {
@@ -571,7 +661,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         if ready || pending {
             mark("create: environment reused");
         } else {
-            request_environment(key);
+            request_environment(key.clone());
             mark("create: environment requested");
         }
 
@@ -582,6 +672,18 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         let app_id = text(params.notification_registration_id)
             .filter(|id| !id.is_empty())
             .unwrap_or_else(|| title.clone());
+
+        // Kept on the window as well: the browser can be released and attached again later, and it
+        // reloads this page when it is.
+        let config = WebViewConfig {
+            title: title.clone(),
+            start_url: text(params.start_url),
+            start_string: text(params.start_string),
+            zoom: params.zoom,
+            dev_tools: params.dev_tools_enabled != 0,
+            context_menu: params.context_menu_enabled != 0,
+            transparent: params.transparent != 0,
+        };
         let width = if params.use_os_default_size != 0 {
             800
         } else {
@@ -663,6 +765,9 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     maximized_seen: params.maximized != 0,
                     minimized_seen: params.minimized != 0,
                     owns_loop: false,
+                    attached: true,
+                    config: config.clone(),
+                    key: key.clone(),
                 }),
             );
         }
@@ -677,7 +782,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
         // The controller is asked for before the window is shown, so the browser's startup and the
         // window's first paint overlap instead of queueing.
-        attach_webview(params, hwnd);
+        attach_webview(key, config, hwnd);
         mark("create: attached");
 
         if params.maximized != 0 {
