@@ -108,15 +108,17 @@ fn active() -> Option<u64> {
     ACTIVE.with(|slot| slot.get())
 }
 
-/// The id of the window with this handle.
+/// The id of the window with this handle, stored on the window itself so the window procedure and
+/// every callback find it without touching the window map.
 fn id_of(hwnd: HWND) -> Option<u64> {
-    let windows = WINDOWS.lock().ok()?;
+    if hwnd.0.is_null() {
+        return None;
+    }
 
-    windows
-        .as_ref()?
-        .iter()
-        .find(|(_, shared)| shared.0.hwnd == hwnd)
-        .map(|(id, _)| *id)
+    // SAFETY: only reads this window's user data.
+    let id = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as u64;
+
+    (id != 0).then_some(id)
 }
 
 /// Drops a window that no longer exists, and reports whether it was the one that pumped the loop.
@@ -130,6 +132,13 @@ fn forget(id: u64) -> Option<bool> {
         .map(|shared| (shared.0.owns_loop, shared.0.hwnd))
         .unwrap_or((false, HWND::default()));
 
+    if !hwnd.0.is_null() {
+        // SAFETY: the window still exists while its destroy message is being handled.
+        unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
+    }
+
     if let Ok(mut slot) = CALLBACKS.lock() {
         if let Some(map) = slot.as_mut() {
             map.remove(&id);
@@ -140,7 +149,7 @@ fn forget(id: u64) -> Option<bool> {
     // waiting for an answer. Neither can be completed once its window is gone.
     if let Ok(mut slot) = WAITING.lock() {
         if let Some(waiting) = slot.as_mut() {
-            waiting.0.retain(|_, (waiting, _)| *waiting != hwnd);
+            waiting.0.retain(|_, (_, waiting, _)| *waiting != hwnd);
         }
     }
 
@@ -207,10 +216,13 @@ fn any_hwnd() -> Option<HWND> {
     hwnd().or_else(|| {
         let windows = WINDOWS.lock().ok()?;
 
+        let windows = windows.as_ref()?;
+
+        // The loop-owning window outlives a popup, so the tray and the hot keys belong there.
         windows
-            .as_ref()?
             .values()
-            .next()
+            .find(|shared| shared.0.owns_loop)
+            .or_else(|| windows.values().next())
             .map(|shared| shared.0.hwnd)
     })
 }
@@ -550,9 +562,40 @@ struct WebViewConfig {
     transparent: bool,
 }
 
-/// The environment for a user data folder. A second window in the same process reuses it instead
-/// of starting another browser process.
-struct EnvironmentSlot(Option<(String, ICoreWebView2Environment)>);
+/// What decides whether an existing environment can serve a window: the profile folder, the
+/// browser arguments and every scheme the window needs. A second window with the same profile can
+/// reuse the environment instead of starting another browser environment.
+#[derive(Clone, PartialEq, Eq)]
+struct EnvironmentKey {
+    folder: String,
+    arguments: Option<String>,
+    schemes: Vec<String>,
+}
+
+impl EnvironmentKey {
+    fn from_params(params: &PhotinoInitParams) -> Self {
+        Self {
+            folder: text(params.temporary_files_path).unwrap_or_default(),
+            arguments: text(params.browser_control_init_parameters)
+                .filter(|value| !value.is_empty()),
+            schemes: scheme_names(params),
+        }
+    }
+
+    /// Whether an environment started for `self` can serve a window that needs `other`.
+    fn serves(&self, other: &Self) -> bool {
+        self.folder == other.folder
+            && self.arguments == other.arguments
+            && other
+                .schemes
+                .iter()
+                .all(|scheme| self.schemes.contains(scheme))
+    }
+}
+
+/// The environment for one profile. A second window with the same needs reuses it instead of
+/// starting another browser environment.
+struct EnvironmentSlot(Option<(EnvironmentKey, ICoreWebView2Environment)>);
 
 // SAFETY: the environment is created on the window thread and only ever read there (create() and
 // the waiting slot are both driven by the message loop); the mutex is what keeps the handle itself
@@ -561,6 +604,10 @@ unsafe impl Send for EnvironmentSlot {}
 unsafe impl Sync for EnvironmentSlot {}
 
 static ENVIRONMENT: Mutex<EnvironmentSlot> = Mutex::new(EnvironmentSlot(None));
+
+/// The environment request that is still starting, so a window created while it runs waits for it
+/// instead of starting a second one for the same profile.
+static ENVIRONMENT_PENDING: Mutex<Option<EnvironmentKey>> = Mutex::new(None);
 
 /// The fixed-version WebView2 runtime path, set before the window is created.
 static RUNTIME_PATH: Mutex<Option<String>> = Mutex::new(None);
@@ -576,7 +623,7 @@ pub fn set_webview2_runtime_path(path: &str) {
 /// The windows waiting for the environment. The environment can finish before or after a window
 /// exists, so both orders have to work — and a second window can be waiting while the first one is
 /// already attached.
-struct WaitingSlot(HashMap<u64, (HWND, WebViewConfig)>);
+struct WaitingSlot(HashMap<u64, (EnvironmentKey, HWND, WebViewConfig)>);
 
 // SAFETY: plain data (a window handle, the startup values) moved between the message loop and the
 // environment callback; nothing in it is dereferenced off the window thread.
@@ -586,15 +633,28 @@ unsafe impl Sync for WaitingSlot {}
 static WAITING: Mutex<Option<WaitingSlot>> = Mutex::new(None);
 
 /// Starts the browser process. Called before the window is created, so that work overlaps with it.
-fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<String>) {
+fn request_environment(key: EnvironmentKey) {
     mark("environment requested");
 
-    let requested = folder.clone();
-    let pending_schemes = schemes.clone();
+    let requested = key.clone();
+    let folder = key.folder.clone();
+    let arguments = key.arguments.clone();
+    let schemes = key.schemes.clone();
+
+    if let Ok(mut slot) = ENVIRONMENT_PENDING.lock() {
+        *slot = Some(key.clone());
+    }
+
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |result, environment| {
             if let Err(error) = &result {
                 trace(&format!("environment failed: {:?}", error));
+            }
+
+            if let Ok(mut slot) = ENVIRONMENT_PENDING.lock() {
+                if slot.as_ref() == Some(&requested) {
+                    *slot = None;
+                }
             }
 
             result?;
@@ -609,22 +669,38 @@ fn request_environment(folder: String, arguments: Option<String>, schemes: Vec<S
                 slot.0 = Some((requested.clone(), environment.clone()));
             }
 
-            // Every window that was waiting for this environment can be attached now.
-            let waiting: Vec<(HWND, WebViewConfig)> = WAITING
+            // Every window this environment can serve is attached now; a window that needs another
+            // profile or another scheme stays queued for the request its own constructor started.
+            let mut unmatched = HashMap::new();
+            let waiting: Vec<(EnvironmentKey, HWND, WebViewConfig)> = WAITING
                 .lock()
                 .ok()
-                .and_then(|mut slot| {
+                .map(|mut slot| {
                     slot.get_or_insert_with(|| WaitingSlot(HashMap::new()))
                         .0
                         .drain()
-                        .map(|(_, waiting)| waiting)
                         .collect::<Vec<_>>()
-                        .into()
                 })
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(id, waiting)| {
+                    if requested.serves(&waiting.0) {
+                        Some(waiting)
+                    } else {
+                        unmatched.insert(id, waiting);
+                        None
+                    }
+                })
+                .collect();
 
-            for (hwnd, config) in waiting {
-                create_controller(&environment, hwnd, config, pending_schemes.clone());
+            if let Ok(mut slot) = WAITING.lock() {
+                if let Some(waiting) = slot.as_mut() {
+                    waiting.0.extend(unmatched);
+                }
+            }
+
+            for (key, hwnd, config) in waiting {
+                create_controller(&environment, hwnd, config, key.schemes);
             }
 
             Ok(())
@@ -1243,7 +1319,7 @@ fn create_controller(
 
 /// Hands the window over: straight to a ready environment, or to whichever one arrives next.
 fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
-    let folder = text(params.temporary_files_path).unwrap_or_default();
+    let key = EnvironmentKey::from_params(params);
 
     let config = WebViewConfig {
         title: text(params.title).unwrap_or_default(),
@@ -1258,7 +1334,7 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
     let environment = ENVIRONMENT.lock().ok().and_then(|slot| {
         slot.0
             .as_ref()
-            .filter(|(known, _)| *known == folder)
+            .filter(|(known, _)| known.serves(&key))
             .map(|(_, environment)| environment.clone())
     });
 
@@ -1267,7 +1343,7 @@ fn attach_webview(params: &PhotinoInitParams, hwnd: HWND) {
     } else if let (Some(id), Ok(mut slot)) = (id_of(hwnd), WAITING.lock()) {
         slot.get_or_insert_with(|| WaitingSlot(HashMap::new()))
             .0
-            .insert(id, (hwnd, config));
+            .insert(id, (key, hwnd, config));
     }
 }
 
@@ -1316,17 +1392,34 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             ..Default::default()
         };
 
-        RegisterClassExW(&definition);
+        // The class is process-wide, so a second window only needs the first registration.
+        static CLASS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        CLASS.get_or_init(|| {
+            RegisterClassExW(&definition);
+        });
         mark("create: class registered");
 
         // The browser process takes the longest, so it is started before the window is built and
         // its startup overlaps with the window's. The controller is attached once both are ready.
-        request_environment(
-            text(params.temporary_files_path).unwrap_or_default(),
-            text(params.browser_control_init_parameters),
-            scheme_names(params),
-        );
-        mark("create: environment requested");
+        // A later window with the same profile and schemes reuses the environment.
+        let key = EnvironmentKey::from_params(params);
+        let ready = ENVIRONMENT
+            .lock()
+            .ok()
+            .and_then(|slot| slot.0.as_ref().map(|(known, _)| known.serves(&key)))
+            .unwrap_or(false);
+        let pending = ENVIRONMENT_PENDING
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|pending| pending.serves(&key));
+
+        if ready || pending {
+            mark("create: environment reused");
+        } else {
+            request_environment(key);
+            mark("create: environment requested");
+        }
 
         // The window's own setting applies until the managed side configures notifications.
         notifications::seed(params.notifications_enabled != 0);
@@ -1387,6 +1480,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
             return 0;
         };
+
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize);
 
         if let Ok(mut slot) = WINDOWS.lock() {
             slot.get_or_insert_with(HashMap::new).insert(

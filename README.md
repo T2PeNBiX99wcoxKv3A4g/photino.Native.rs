@@ -16,7 +16,10 @@ A process can own several windows on every platform: each constructor returns an
 passes back with every call, and the window procedure, the delegate callbacks and the browser
 callbacks re-establish it while they run, so a call, a callback and a scheme answer always reach the
 window they belong to. Closing the window that pumps the message loop ends the process; closing any
-other window only closes that window.
+other window only closes that window. A window that shares its profile and custom schemes with an
+existing one reuses that WebView2 environment instead of starting another browser environment;
+WebView2 fixes the scheme list when a profile's environment is created, so a window that adds a new
+scheme needs its own `TemporaryFilesPath` on Windows.
 
 | Area | Linux | Windows | macOS |
 |---|---|---|---|
@@ -181,18 +184,23 @@ pwsh ./build-and-copy.ps1 -WhatIf         # say what would be copied
 ## Startup
 
 On Windows the browser process is started before the window is created and the window is shown
-only after the controller has been asked for, so the three overlap instead of queueing.
+only after the controller has been asked for, so the three overlap instead of queueing. A second
+window with the same profile and schemes reuses the running environment.
 
-Measured on this machine (picker window, `PHOTINO_TRACE=1` writes the timings to
-`%TEMP%\photino-rs.log`, the log is silent otherwise):
+Measured on this machine with a warm WebView2 profile (a 500x350 window whose page sends one web
+message as soon as it runs; `PHOTINO_TRACE=1` writes the timings to `%TEMP%\photino-rs.log`, the log
+is silent otherwise; the clock starts at `Photino_ctor`):
 
-| Mark | Before | Now |
-|---|---|---|
-| controller ready | 380-440 ms | 335-350 ms |
-| first message from the page | 940-1070 ms | 860-930 ms |
+| Mark | Time after the constructor |
+|---|---|
+| window shown | 41-51 ms |
+| controller ready | 277-316 ms |
+| first message from the page | 473-510 ms |
 
-Almost all of what is left is WebView2 starting its browser process (~300 ms) and the page
-loading and running (~500 ms); both are outside this library.
+The environment is ready in about 6 ms because the browser process is already warm; a cold start
+adds WebView2's own startup. After that, almost all of what is left is WebView2 creating the
+controller (~280 ms) and the page loading and running (~190 ms); both are outside this library.
+The managed side sees the first message 505-545 ms after `Main` starts.
 
 ## Licence
 
