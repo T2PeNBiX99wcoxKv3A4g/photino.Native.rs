@@ -31,6 +31,19 @@ pub extern "C" fn Photino_GetGrantBrowserPermissions(instance: *mut c_void, enab
     );
 }
 
+/// Grants or stops granting the page's permission requests (camera, microphone, …). Unlike the
+/// constructor's flag, this takes effect on a window that already exists.
+#[no_mangle]
+pub extern "C" fn Photino_SetGrantBrowserPermissions(instance: *mut c_void, grant: u8) {
+    let _scope = host::scope(instance);
+
+    let grant = grant != 0;
+
+    // The getter reads the stored settings, so they follow the window.
+    update_settings(|settings| settings.grant_browser_permissions = grant);
+    host::set_grant_browser_permissions(grant);
+}
+
 #[no_mangle]
 pub extern "C" fn Photino_GetMediaAutoplayEnabled(instance: *mut c_void, enabled: *mut u8) {
     let _scope = host::scope(instance);

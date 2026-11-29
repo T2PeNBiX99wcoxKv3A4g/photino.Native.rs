@@ -182,6 +182,7 @@ define_class!(
                     HANDLERS.with(|slot| {
                         slot.borrow_mut().remove(&id);
                     });
+                    webview::forget_permission_delegate(id);
                 });
             }
 
@@ -412,6 +413,9 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
     window.setContentView(Some(&webview));
 
+    // The delegate has to be in place before the page can ask for the camera or the microphone.
+    webview::attach_permission_delegate(id, &webview);
+
     match (text(params.start_url), text(params.start_string)) {
         (Some(url), _) => {
             if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
@@ -463,6 +467,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 maximum: (params.max_width.max(0), params.max_height.max(0)),
                 zoomed: params.maximized != 0,
                 context_menu: params.context_menu_enabled != 0,
+                grant_permissions: params.grant_browser_permissions != 0,
                 resource_handler: None,
                 legacy_handler: params.custom_scheme_handler,
                 owns_loop: false,

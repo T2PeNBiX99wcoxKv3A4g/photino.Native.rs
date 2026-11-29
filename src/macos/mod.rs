@@ -141,6 +141,8 @@ pub struct Window {
     pub zoomed: bool,
     /// Whether the page may open its own context menu.
     pub context_menu: bool,
+    /// Whether the page's permission requests (camera, microphone, …) are granted without asking.
+    pub grant_permissions: bool,
     /// The handler that answers this window's scheme requests; the constructor's handler is the
     /// fallback while none has been set.
     pub resource_handler: Option<ResourceRequestCallback>,

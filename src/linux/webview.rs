@@ -120,6 +120,11 @@ pub fn set_context_menu(enabled: bool) {
     with_mut(|window| window.context_menu = enabled);
 }
 
+/// Grants or stops granting the page's permission requests (camera, microphone, …) from now on.
+pub fn set_grant_browser_permissions(grant: bool) {
+    with_mut(|window| window.grant_permissions = grant);
+}
+
 pub fn set_dev_tools(enabled: bool) {
     with(|window| {
         if let Some(settings) = webkit2gtk::WebViewExt::settings(&window.view) {

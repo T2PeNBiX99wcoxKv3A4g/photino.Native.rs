@@ -2,6 +2,86 @@
 
 use super::profile_identifier;
 use super::*;
+use objc2_web_kit::{
+    WKFrameInfo, WKMediaCaptureType, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate,
+};
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PhotinoPermissionDelegate"]
+    struct PermissionDelegate;
+
+    unsafe impl NSObjectProtocol for PermissionDelegate {}
+
+    unsafe impl WKUIDelegate for PermissionDelegate {
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        unsafe fn media_capture(
+            &self,
+            web_view: &WKWebView,
+            _origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            _capture: WKMediaCaptureType,
+            decision: &DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            let _scope = id_of_view(web_view).map(scope_id);
+
+            // A window that does not grant is answered with the prompt WebKit would have shown for an
+            // unhandled request, so the user still decides.
+            let answer = if with(|window| window.grant_permissions).unwrap_or(false) {
+                WKPermissionDecision::Grant
+            } else {
+                WKPermissionDecision::Prompt
+            };
+
+            decision.call((answer,));
+        }
+    }
+);
+
+impl PermissionDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm);
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+thread_local! {
+    /// The permission delegate of every window. A web view refers to its UI delegate weakly, so the
+    /// object is kept alive here, the same way the window delegate and the message handler are.
+    static PERMISSION_DELEGATES:
+        RefCell<std::collections::HashMap<u64, Retained<PermissionDelegate>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Gives the web view the delegate that answers camera and microphone requests, before it loads.
+pub(super) fn attach_permission_delegate(id: u64, web_view: &WKWebView) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    let delegate = PermissionDelegate::new(mtm);
+
+    // SAFETY: the web view only refers to the delegate weakly, and the map below keeps it alive.
+    unsafe { web_view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+
+    PERMISSION_DELEGATES.with(|slot| {
+        slot.borrow_mut().insert(id, delegate);
+    });
+}
+
+/// Grants or stops granting the page's permission requests (camera, microphone, …) from now on.
+pub fn set_grant_browser_permissions(grant: bool) {
+    with_mut(|window| window.grant_permissions = grant);
+}
+
+/// Drops the permission delegate of a window that no longer exists.
+pub(super) fn forget_permission_delegate(id: u64) {
+    PERMISSION_DELEGATES.with(|slot| {
+        slot.borrow_mut().remove(&id);
+    });
+}
 
 /// Initializes the application and the profile's website data store before the window exists.
 pub fn prewarm(params: &PhotinoInitParams) -> bool {

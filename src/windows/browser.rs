@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller2, ICoreWebView2Controller3,
     ICoreWebView2CustomSchemeRegistration, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, COREWEBVIEW2_COLOR, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
@@ -22,6 +23,19 @@ pub(super) fn forget(hwnd: HWND) {
         if let Some(waiting) = slot.as_mut() {
             waiting.0.retain(|_, (_, waiting, _)| *waiting != hwnd);
         }
+    }
+}
+
+/// Answers a permission request the page made. Granting is the managed side's decision, per window; a
+/// window that does not grant leaves the request to WebView2's own prompt.
+fn grant_requested_permission(args: &ICoreWebView2PermissionRequestedEventArgs) {
+    if !with(|window| window.grant_permissions).unwrap_or(false) {
+        return;
+    }
+
+    // SAFETY: the request and its arguments are alive for this callback.
+    unsafe {
+        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
     }
 }
 
@@ -405,6 +419,20 @@ fn create_controller(
                 );
                 let _ = webview.add_WebMessageReceived(&message_handler, &mut token);
 
+                let mut permission_token = Default::default();
+                let permission_handler = webview2_com::PermissionRequestedEventHandler::create(
+                    Box::new(move |_sender, args| {
+                        let _scope = id.map(scope_id);
+
+                        if let Some(args) = args {
+                            grant_requested_permission(&args);
+                        }
+
+                        Ok(())
+                    }),
+                );
+                let _ = webview.add_PermissionRequested(&permission_handler, &mut permission_token);
+
                 if let Some(url) = start_url.as_deref() {
                     let navigated = webview.Navigate(&HSTRING::from(url));
                     trace(&format!("navigate {url} -> {:?}", navigated.map(|_| ())));
@@ -609,6 +637,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     maximum: (params.max_width, params.max_height),
                     app_id,
                     icon: text(params.window_icon_file),
+                    grant_permissions: params.grant_browser_permissions != 0,
                     fullscreen,
                     windowed_style,
                     windowed_rect: RECT {

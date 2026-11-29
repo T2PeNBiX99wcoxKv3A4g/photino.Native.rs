@@ -94,6 +94,7 @@ mod unsupported {
     pub fn set_transparent(_transparent: bool) {}
     pub fn set_context_menu(_enabled: bool) {}
     pub fn set_dev_tools(_enabled: bool) {}
+    pub fn set_grant_browser_permissions(_grant: bool) {}
     pub fn start_dragging() {}
     pub fn monitors(_callback: MonitorsCallback) {}
     pub fn register_schemes(_names: &[*const c_char; 16], _handler: Option<ResourceCallback>) {}

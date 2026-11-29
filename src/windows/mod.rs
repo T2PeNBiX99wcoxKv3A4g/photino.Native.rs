@@ -33,6 +33,8 @@ pub struct Window {
     /// The AppUserModelID toasts are attributed to: the constructor's id, or the window title.
     pub app_id: String,
     pub icon: Option<String>,
+    /// Whether the page's permission requests (camera, microphone, …) are granted without asking.
+    pub grant_permissions: bool,
     /// Whether the window is covering its monitor as a borderless popup.
     pub fullscreen: bool,
     /// The style and frame a full-screen window goes back to.
@@ -633,8 +635,8 @@ pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file
 pub use resources::{register_schemes, reply_resource, set_resource_handler};
 pub use webview::{
     clear_browser_autofill, execute_script, get_zoom, invoke, navigate_to_string, navigate_to_url,
-    send_web_message, set_context_menu, set_dev_tools, set_page_suspended, set_transparent,
-    set_zoom,
+    send_web_message, set_context_menu, set_dev_tools, set_grant_browser_permissions,
+    set_page_suspended, set_transparent, set_zoom,
 };
 pub use window::{
     center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,
