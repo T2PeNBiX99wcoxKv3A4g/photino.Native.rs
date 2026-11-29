@@ -297,7 +297,9 @@ fn resource_handlers(
 }
 
 thread_local! {
-    static SCHEME_HANDLERS: RefCell<Vec<Retained<SchemeHandler>>> = const { RefCell::new(Vec::new()) };
+    /// The scheme handlers of every window, kept alive while the window is.
+    static SCHEME_HANDLERS: RefCell<std::collections::HashMap<u64, Vec<Retained<SchemeHandler>>>> =
+        RefCell::new(std::collections::HashMap::new());
 
     /// Scheme requests waiting for an answer that arrives later.
     static DEFERRED: RefCell<std::collections::HashMap<u64, Retained<ProtocolObject<dyn WKURLSchemeTask>>>> =
@@ -321,8 +323,15 @@ define_class!(
         }
 
         #[unsafe(method(webView:stopURLSchemeTask:))]
-        unsafe fn stop(&self, _web_view: &WKWebView, _task: &ProtocolObject<dyn WKURLSchemeTask>) {
-            // Every answer is sent in one go, so there is nothing left to stop.
+        unsafe fn stop(&self, _web_view: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            // WebKit cancelled the request, so the task is dropped and a later reply finds nothing
+            // to deliver; the answer it carries is freed by reply_resource then.
+            let asked = std::ptr::from_ref(task) as usize;
+
+            DEFERRED.with(|slot| {
+                slot.borrow_mut()
+                    .retain(|_, known| std::ptr::from_ref(&**known) as usize != asked);
+            });
         }
     }
 );
@@ -724,18 +733,36 @@ define_class!(
             let id = window.as_ref().and_then(|window| id_of_window(window));
 
             let owns_loop = id
-                .and_then(|id| WINDOWS.with(|slot| slot.borrow_mut().remove(&id)))
-                .map(|window| window.owns_loop)
+                .and_then(|id| {
+                    WINDOWS.with(|slot| slot.borrow().get(&id).map(|window| window.owns_loop))
+                })
                 .unwrap_or(true);
 
             if let Some(id) = id {
-                if let Ok(mut slot) = CALLBACKS.lock() {
-                    if let Some(map) = slot.as_mut() {
-                        map.remove(&id);
-                    }
-                }
+                // The delegate is only kept alive by this module, so dropping it from inside its own
+                // callback could deallocate `self` before the method returns; clean up right after.
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    WINDOWS.with(|slot| {
+                        slot.borrow_mut().remove(&id);
+                    });
 
-                CONTROLLERS.with(|slot| slot.borrow_mut().retain(|(_, known)| *known != id));
+                    if let Ok(mut slot) = CALLBACKS.lock() {
+                        if let Some(map) = slot.as_mut() {
+                            map.remove(&id);
+                        }
+                    }
+
+                    CONTROLLERS.with(|slot| slot.borrow_mut().retain(|(_, known)| *known != id));
+                    SCHEME_HANDLERS.with(|slot| {
+                        slot.borrow_mut().remove(&id);
+                    });
+                    DELEGATES.with(|slot| {
+                        slot.borrow_mut().remove(&id);
+                    });
+                    HANDLERS.with(|slot| {
+                        slot.borrow_mut().remove(&id);
+                    });
+                });
             }
 
             // Ending the application takes every window down, so only the window that pumps the
@@ -757,14 +784,11 @@ impl WindowDelegate {
 }
 
 thread_local! {
-    static DELEGATES: RefCell<Vec<Retained<WindowDelegate>>> = const { RefCell::new(Vec::new()) };
-    static HANDLERS: RefCell<Vec<Retained<MessageHandler>>> = const { RefCell::new(Vec::new()) };
-
-    /// The zoomed (maximized) state the delegate last reported.
-    static ZOOMED: Cell<bool> = const { Cell::new(false) };
-
-    /// Whether the page may open its own context menu.
-    static CONTEXT_MENU: Cell<bool> = const { Cell::new(true) };
+    /// The window delegate and script-message handler of every window, kept alive while it is.
+    static DELEGATES: RefCell<std::collections::HashMap<u64, Retained<WindowDelegate>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static HANDLERS: RefCell<std::collections::HashMap<u64, Retained<MessageHandler>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// The height of the main screen, so the top-left coordinates the managed side uses can be turned
@@ -894,6 +918,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     // Every scheme the constructor asked for is answered by a handler, registered before the web
     // view exists: WebKit only accepts a scheme handler on the configuration. The handler answers
     // for the window whose page asked, so the constructor's one is kept with the window below.
+    let mut scheme_handlers = Vec::new();
+
     for name in params
         .custom_scheme_names
         .iter()
@@ -909,8 +935,12 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             );
         }
 
-        SCHEME_HANDLERS.with(|slot| slot.borrow_mut().push(scheme_handler));
+        scheme_handlers.push(scheme_handler);
     }
+
+    SCHEME_HANDLERS.with(|slot| {
+        slot.borrow_mut().insert(id, scheme_handlers);
+    });
     let controller = unsafe { WKUserContentController::new(mtm) };
     let handler = MessageHandler::new(mtm);
 
@@ -1007,10 +1037,14 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         unsafe { webview.setPageZoom(params.zoom as f64 / 100.0) };
     }
 
-    HANDLERS.with(|slot| slot.borrow_mut().push(handler));
-    DELEGATES.with(|slot| slot.borrow_mut().push(WindowDelegate::new(mtm)));
+    HANDLERS.with(|slot| {
+        slot.borrow_mut().insert(id, handler);
+    });
+    DELEGATES.with(|slot| {
+        slot.borrow_mut().insert(id, WindowDelegate::new(mtm));
+    });
 
-    if let Some(delegate) = DELEGATES.with(|slot| slot.borrow().last().cloned()) {
+    if let Some(delegate) = DELEGATES.with(|slot| slot.borrow().get(&id).cloned()) {
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     }
 

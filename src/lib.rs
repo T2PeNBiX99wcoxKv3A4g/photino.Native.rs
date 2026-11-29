@@ -759,6 +759,26 @@ mod platform {
             glib::Propagation::Proceed
         });
 
+        // GTK destroys a window after the delete event lets it through, whether the close came from
+        // the title bar or from the managed side. Drop everything that belonged to it there, and end
+        // the loop only for the window that owns it.
+        window.connect_destroy(move |_| {
+            let _scope = scope_id(id);
+
+            let owns_loop = WINDOWS
+                .with(|slot| slot.borrow_mut().remove(&id))
+                .map(|window| window.owns_loop)
+                .unwrap_or(false);
+
+            CALLBACKS.with(|slot| {
+                slot.borrow_mut().remove(&id);
+            });
+
+            if owns_loop {
+                quit();
+            }
+        });
+
         window.connect_configure_event(move |_, event| {
             let _scope = scope_id(id);
 
@@ -872,10 +892,19 @@ mod platform {
             return;
         };
 
-        let window = WINDOWS.with(|slot| slot.borrow_mut().remove(&id));
+        let owns_loop = with(|window| window.owns_loop).unwrap_or(true);
 
-        if let Some(window) = window {
-            window.window.close();
+        with(|window| window.window.close());
+
+        WINDOWS.with(|slot| {
+            slot.borrow_mut().remove(&id);
+        });
+        CALLBACKS.with(|slot| {
+            slot.borrow_mut().remove(&id);
+        });
+
+        if owns_loop {
+            quit();
         }
     }
 

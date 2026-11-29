@@ -121,16 +121,32 @@ fn id_of(hwnd: HWND) -> Option<u64> {
 
 /// Drops a window that no longer exists, and reports whether it was the one that pumped the loop.
 fn forget(id: u64) -> Option<bool> {
-    let owned_loop = WINDOWS
+    let removed = WINDOWS
         .lock()
         .ok()
-        .and_then(|mut slot| slot.as_mut().and_then(|map| map.remove(&id)))
-        .map(|shared| shared.0.owns_loop)
-        .unwrap_or(false);
+        .and_then(|mut slot| slot.as_mut().and_then(|map| map.remove(&id)));
+
+    let (owned_loop, hwnd) = removed
+        .map(|shared| (shared.0.owns_loop, shared.0.hwnd))
+        .unwrap_or((false, HWND::default()));
 
     if let Ok(mut slot) = CALLBACKS.lock() {
         if let Some(map) = slot.as_mut() {
             map.remove(&id);
+        }
+    }
+
+    // A window can disappear before the environment arrives, and a scheme request can still be
+    // waiting for an answer. Neither can be completed once its window is gone.
+    if let Ok(mut slot) = WAITING.lock() {
+        if let Some(waiting) = slot.as_mut() {
+            waiting.0.retain(|_, (waiting, _)| *waiting != hwnd);
+        }
+    }
+
+    if let Ok(mut slot) = DEFERRED.lock() {
+        if let Some(map) = slot.as_mut() {
+            map.retain(|_, deferred| deferred.hwnd != hwnd);
         }
     }
 
