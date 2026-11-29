@@ -1,0 +1,521 @@
+// The window itself: caption, geometry, state, icon, the non-client drag loops and the
+// monitor queries.
+
+use super::*;
+
+use windows::core::BOOL;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus};
+
+pub fn set_title(title: &str) {
+    with_mut(|window| window.title = title.to_string());
+
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: setting the caption of a live window.
+        unsafe {
+            let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
+        }
+    }
+}
+
+pub fn get_title() -> String {
+    with(|window| window.title.clone()).unwrap_or_default()
+}
+
+pub fn set_size(width: c_int, height: c_int) {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: resizing this window.
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+        }
+    }
+}
+
+pub fn set_min_size(width: c_int, height: c_int) {
+    with_mut(|window| window.minimum = (width, height));
+
+    // The new limit only takes effect on the next resize, so the window is asked to reconsider.
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: reading and resizing this window.
+        unsafe {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                (rect.right - rect.left).max(width),
+                (rect.bottom - rect.top).max(height),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+pub fn set_max_size(width: c_int, height: c_int) {
+    with_mut(|window| window.maximum = (width, height));
+
+    // A window that is already larger than the new limit has to be brought back under it.
+    let (current_width, current_height) = get_size();
+    let target_width = if width > 0 {
+        current_width.min(width)
+    } else {
+        current_width
+    };
+    let target_height = if height > 0 {
+        current_height.min(height)
+    } else {
+        current_height
+    };
+
+    if (target_width, target_height) != (current_width, current_height) {
+        set_size(target_width, target_height);
+    }
+}
+
+pub fn set_position(x: c_int, y: c_int) {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: moving this window.
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        }
+    }
+}
+
+pub fn get_size() -> (c_int, c_int) {
+    match hwnd() {
+        // SAFETY: reading this window's rectangle.
+        Some(hwnd) => unsafe {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            (rect.right - rect.left, rect.bottom - rect.top)
+        },
+        None => (0, 0),
+    }
+}
+
+pub fn get_position() -> (c_int, c_int) {
+    match hwnd() {
+        // SAFETY: reading this window's rectangle.
+        Some(hwnd) => unsafe {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            (rect.left, rect.top)
+        },
+        None => (0, 0),
+    }
+}
+
+pub fn set_resizable(resizable: bool) {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    // SAFETY: changing this window's style. The current style is kept, so a chromeless or
+    // full-screen window does not grow a title bar when this is called.
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let frame = WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+        let style = if resizable {
+            current | frame
+        } else {
+            current & !frame
+        };
+
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn get_resizable() -> bool {
+    match hwnd() {
+        // SAFETY: reading this window's style.
+        Some(hwnd) => unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 },
+        None => false,
+    }
+}
+
+pub fn set_topmost(topmost: bool) {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: changing this window's place in the z-order.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(if topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                }),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
+pub fn get_topmost() -> bool {
+    match hwnd() {
+        // SAFETY: reading this window's extended style.
+        Some(hwnd) => unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 },
+        None => false,
+    }
+}
+
+pub fn set_minimized(minimized: bool) {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: showing this window in another state.
+        unsafe {
+            let _ = ShowWindow(hwnd, if minimized { SW_MINIMIZE } else { SW_RESTORE });
+        }
+    }
+}
+
+pub fn get_minimized() -> bool {
+    match hwnd() {
+        // SAFETY: reading this window's state.
+        Some(hwnd) => unsafe { IsIconic(hwnd).as_bool() },
+        None => false,
+    }
+}
+
+pub fn set_maximized(maximized: bool) {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: showing this window in another state.
+        unsafe {
+            let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_RESTORE });
+        }
+    }
+}
+
+pub fn get_maximized() -> bool {
+    match hwnd() {
+        // SAFETY: reading this window's state.
+        Some(hwnd) => unsafe { IsZoomed(hwnd).as_bool() },
+        None => false,
+    }
+}
+
+pub fn set_full_screen(full: bool) {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    let Some((is_full, style, rect)) = with(|window| {
+        (
+            window.fullscreen,
+            window.windowed_style,
+            window.windowed_rect,
+        )
+    }) else {
+        return;
+    };
+
+    if is_full == full {
+        return;
+    }
+
+    // SAFETY: the window is live and these calls change only this window.
+    unsafe {
+        if full {
+            let mut current = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut current);
+            let current_style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+
+            with_mut(|window| {
+                window.fullscreen = true;
+                window.windowed_style = current_style;
+                window.windowed_rect = current;
+            });
+
+            // A borderless popup over the monitor, which is what the managed side expects a
+            // full-screen window to be: no title bar and no taskbar over it.
+            let style = WINDOW_STYLE((current_style.0 | WS_POPUP.0) & !WS_OVERLAPPEDWINDOW.0);
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+            cover_monitor(hwnd);
+        } else {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+
+            with_mut(|window| window.fullscreen = false);
+        }
+    }
+}
+
+pub fn get_full_screen() -> bool {
+    with(|window| window.fullscreen).unwrap_or(false)
+}
+
+/// Stretches the window over the monitor it is on, keeping the frame out of the way.
+pub(super) fn cover_monitor(hwnd: HWND) {
+    // SAFETY: reading the monitor around this window and moving the window there.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return;
+        }
+
+        let area = info.rcMonitor;
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn restore() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: restoring this window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+}
+
+pub fn close() {
+    // Closing is queued instead of done on the spot: a close is usually asked for from inside a
+    // WebView2 callback, and destroying the window under that call deadlocks the web view.
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: posting to this thread's queue.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn focus() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: bringing this window forward.
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+pub fn handle() -> *mut c_void {
+    hwnd().map(|hwnd| hwnd.0).unwrap_or(std::ptr::null_mut())
+}
+
+pub fn screen_dpi() -> u32 {
+    // SAFETY: reading the DPI of this window.
+    hwnd()
+        .map(|hwnd| unsafe { GetDpiForWindow(hwnd) })
+        .unwrap_or(96)
+}
+
+pub fn set_icon_file(path: &str) {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    // SAFETY: loading an icon and setting it on this window.
+    unsafe {
+        let icon = LoadImageW(
+            None,
+            &HSTRING::from(path),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_LOADFROMFILE | LR_DEFAULTSIZE,
+        );
+
+        if let Ok(icon) = icon {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+}
+
+pub fn start_dragging() {
+    begin_drag(HTCAPTION);
+}
+
+pub fn start_resizing(hit_test: c_int) {
+    let Some(code) = hit_test_code(hit_test) else {
+        return;
+    };
+
+    begin_drag(code);
+}
+
+/// Hands the window a non-client hit test, which is how Windows starts its own move and resize
+/// loops. The mouse is already captured by the page, so the system takes the drag from here.
+fn begin_drag(code: u32) {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    // SAFETY: releasing this thread's capture and handing the hit test to the window procedure.
+    unsafe {
+        let _ = ReleaseCapture();
+        SendMessageW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            Some(WPARAM(code as usize)),
+            Some(LPARAM(0)),
+        );
+    }
+}
+
+/// The non-client hit test for each edge of the managed `PhotinoWindowHitTestCode`.
+fn hit_test_code(hit_test: c_int) -> Option<u32> {
+    Some(match hit_test {
+        0 => HTLEFT,
+        1 => HTRIGHT,
+        2 => HTTOP,
+        3 => HTBOTTOM,
+        4 => HTTOPLEFT,
+        5 => HTTOPRIGHT,
+        6 => HTBOTTOMLEFT,
+        7 => HTBOTTOMRIGHT,
+        _ => return None,
+    })
+}
+
+pub fn center() {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    // SAFETY: reading the window and its monitor, then moving it.
+    unsafe {
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            let left = info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2;
+            let top = info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2;
+
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                left,
+                top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+pub fn monitors(callback: MonitorsCallback) {
+    struct Visit {
+        callback: MonitorsCallback,
+        stop: bool,
+    }
+
+    unsafe extern "system" fn visit_monitor(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: the data pointer is the Visit owned by monitors() for the length of the call.
+        let context = &mut *(data.0 as *mut Visit);
+
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            return TRUE;
+        }
+
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+
+        let area = info.monitorInfo.rcMonitor;
+        let work = info.monitorInfo.rcWork;
+
+        let answer = Monitor {
+            monitor: [
+                area.left,
+                area.top,
+                area.right - area.left,
+                area.bottom - area.top,
+            ],
+            work: [
+                work.left,
+                work.top,
+                work.right - work.left,
+                work.bottom - work.top,
+            ],
+            scale: dpi_x as f64 / 96.0,
+        };
+
+        if (context.callback)(&answer) == 0 {
+            context.stop = true;
+            return FALSE;
+        }
+
+        TRUE
+    }
+
+    let mut context = Visit {
+        callback,
+        stop: false,
+    };
+
+    // SAFETY: the enumeration is synchronous and the context outlives it.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(visit_monitor),
+            LPARAM(&mut context as *mut Visit as isize),
+        );
+    }
+}

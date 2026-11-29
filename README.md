@@ -92,18 +92,39 @@ instead of being ignored.
 The backends are laid out one concern per file, so a file stays readable:
 
 ```
-src/lib.rs                 shared types, settings, the Linux backend
-src/exports.rs             the C ABI
-src/windows.rs             the window, WebView2, window calls, the message loop
-src/windows/dialogs.rs     the shell dialogs and the message box
+src/lib.rs                    shared types, settings, the platform modules
+src/exports.rs                the C ABI entry points, one file per concern
+src/linux/mod.rs              the GTK/WebKitGTK backend: windows, contexts, callbacks
+src/linux/create.rs           building the window and the page, and ending them
+src/linux/window.rs           caption, geometry, state, icon and the drag loops
+src/linux/webview.rs          navigation, scripts, messages and browser settings
+src/linux/tray.rs             the notification-area icon and its menu
+src/linux/dialogs.rs          the GTK file and message dialogs
+src/linux/notifications.rs    desktop notifications over D-Bus
+src/linux/resources.rs        the custom-scheme bridge
+src/linux/shortcuts.rs        the shell-shortcut calls, which Linux does not have
+src/linux/hotkeys.rs          X11 grabs and the desktop portal's GlobalShortcuts
+src/windows/mod.rs            the Win32/WebView2 backend: windows, callbacks, wnd_proc
+src/windows/browser.rs        the WebView2 environment and the window lifecycle
+src/windows/window.rs         caption, geometry, state, icon and the drag loops
+src/windows/webview.rs        navigation, scripts, messages and browser settings
+src/windows/resources.rs      the custom-scheme bridge
+src/windows/dialogs.rs        the shell dialogs and the message box
 src/windows/notifications.rs  the toast, its app id and the click it reports
-src/windows/shortcuts.rs   shell links: writing one, and reading its target and app id
-src/windows/tray.rs        the notification-area icon and its menu
-src/windows/hotkeys.rs     global hot keys, queued until the window exists
-src/linux/hotkeys.rs       X11 grabs and the desktop portal's GlobalShortcuts
-src/macos.rs               the window, WKWebView, window calls
-src/macos/tray.rs          the status-bar item and its menu
-src/macos/hotkeys.rs       the AppKit event monitor behind global hot keys
+src/windows/shortcuts.rs      shell links: writing one, and reading its target and app id
+src/windows/tray.rs           the notification-area icon and its menu
+src/windows/hotkeys.rs        global hot keys, queued until the window exists
+src/macos/mod.rs              the AppKit/WKWebView backend: windows, callbacks, message handler
+src/macos/create.rs           building the window, the page and the window delegate
+src/macos/window.rs           caption, geometry, state, icon and the drag loops
+src/macos/webview.rs          navigation, scripts, messages and browser settings
+src/macos/resources.rs        the custom-scheme bridge
+src/macos/callbacks.rs        the callback slots the managed side replaces
+src/macos/dialogs.rs          the open/save panels and the message box
+src/macos/notifications.rs    UserNotifications, with the osascript fallback
+src/macos/shortcuts.rs        the shell-shortcut calls, which macOS does not have
+src/macos/tray.rs             the status-bar item and its menu
+src/macos/hotkeys.rs          the AppKit event monitor behind global hot keys
 ```
 
 

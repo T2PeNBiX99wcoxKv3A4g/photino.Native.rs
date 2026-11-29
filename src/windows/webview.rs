@@ -1,0 +1,257 @@
+// What managed code does to the page: navigation, scripts, messages, zoom, and the browser
+// settings that have nothing to do with the window frame.
+
+use super::*;
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Profile2, ICoreWebView2_13,
+    ICoreWebView2_3, COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
+};
+use webview2_com::{ClearBrowsingDataCompletedHandler, TrySuspendCompletedHandler};
+use windows::core::Interface;
+
+pub fn navigate_to_url(url: &str) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: the copy above keeps the web view alive for this call.
+    unsafe {
+        let _ = webview.Navigate(&HSTRING::from(url));
+    }
+}
+
+pub fn navigate_to_string(content: &str) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: same as above.
+    unsafe {
+        let _ = webview.NavigateToString(&HSTRING::from(content));
+    }
+}
+
+/// Freezes the page while the window is out of sight, or lets it run again. A frozen WebView2 keeps
+/// the page and gives back its renderer memory; resuming needs no reload.
+pub fn set_page_suspended(suspended: bool) -> u8 {
+    let Some(controller) = controller() else {
+        return 0;
+    };
+    let Some(webview) = webview() else {
+        return 0;
+    };
+    let Ok(webview) = webview.cast::<ICoreWebView2_3>() else {
+        return 0;
+    };
+
+    if suspended {
+        // WebView2 only suspends a web view that is not visible; a hidden window does not tell it.
+        // SAFETY: the controller is alive for the call.
+        let _ = unsafe { controller.SetIsVisible(false) };
+
+        let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+
+        // SAFETY: the web view is alive for the call; WebView2 keeps the handler until it answers.
+        match unsafe { webview.TrySuspend(&handler) } {
+            Ok(()) => 1,
+            Err(_) => {
+                // Nothing was suspended, so the view has to stay visible for the next show.
+                // SAFETY: same as above.
+                let _ = unsafe { controller.SetIsVisible(true) };
+                0
+            }
+        }
+    } else {
+        // SAFETY: same as above.
+        let resumed = unsafe { webview.Resume().is_ok() };
+        // SAFETY: same as above.
+        let _ = unsafe { controller.SetIsVisible(true) };
+        u8::from(resumed)
+    }
+}
+
+pub fn send_web_message(message: &str) {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    // SAFETY: the thread check only reads state of this thread and the window's owner.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() {
+            if let Some(webview) = webview() {
+                let _ = webview.PostWebMessageAsString(&HSTRING::from(message));
+            }
+            return;
+        }
+
+        let boxed = Box::into_raw(Box::new(message.to_string()));
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_SEND_MESSAGE,
+            WPARAM(0),
+            LPARAM(boxed as isize),
+        );
+    }
+}
+
+pub fn execute_script(script: &str) -> bool {
+    let Some(webview) = webview() else {
+        return false;
+    };
+
+    // SAFETY: the copy above keeps the web view alive for this call.
+    unsafe { webview.ExecuteScript(&HSTRING::from(script), None).is_ok() }
+}
+
+pub fn invoke(action: Action) {
+    trace("invoke: enter");
+
+    // Both calls only read the current thread and the window's owner, so the lock is released
+    // before anything waits: the work itself needs the same lock.
+    let Some((hwnd, on_window_thread)) = with(|window| unsafe {
+        (
+            window.hwnd,
+            GetWindowThreadProcessId(window.hwnd, None) == GetCurrentThreadId(),
+        )
+    }) else {
+        trace("invoke: no window");
+        return;
+    };
+
+    trace(&format!(
+        "invoke: hwnd {:?} direct={}",
+        hwnd, on_window_thread
+    ));
+
+    if on_window_thread {
+        action();
+        trace("invoke: done direct");
+        return;
+    }
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let id = INVOKE_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    if let Ok(mut waiters) = INVOKE_WAITERS.lock() {
+        waiters.insert(id, sender);
+    }
+
+    // On the window's own thread the work is simply done; from another thread it is posted and
+    // waited for, which is also what keeps the caller's delegate alive while it runs.
+    unsafe {
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_INVOKE,
+            WPARAM(action as usize),
+            LPARAM(id as isize),
+        );
+    }
+
+    let _ = receiver.recv();
+}
+
+pub fn set_zoom(zoom: c_int) {
+    let Some(controller) = controller() else {
+        return;
+    };
+
+    // SAFETY: the controller is kept alive by the copy above.
+    unsafe {
+        if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
+            let _ = controller3.SetZoomFactor(zoom as f64 / 100.0);
+        }
+    }
+}
+
+pub fn get_zoom() -> c_int {
+    let Some(controller) = controller() else {
+        return 100;
+    };
+
+    // SAFETY: same as above.
+    unsafe {
+        if let Ok(controller3) = controller.cast::<ICoreWebView2Controller3>() {
+            let mut factor = 1.0f64;
+            if controller3.ZoomFactor(&mut factor).is_ok() {
+                return (factor * 100.0) as c_int;
+            }
+        }
+    }
+
+    100
+}
+
+pub fn set_transparent(transparent: bool) {
+    let Some(controller) = controller() else {
+        return;
+    };
+
+    // SAFETY: the controller is kept alive by the copy above.
+    unsafe {
+        if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
+            let _ = controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                A: if transparent { 0 } else { 255 },
+                R: 255,
+                G: 255,
+                B: 255,
+            });
+        }
+    }
+}
+
+pub fn set_context_menu(enabled: bool) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: the copy above keeps the web view alive for this call.
+    unsafe {
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetAreDefaultContextMenusEnabled(enabled);
+        }
+    }
+}
+
+pub fn set_dev_tools(enabled: bool) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: same as above.
+    unsafe {
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetAreDevToolsEnabled(enabled);
+        }
+    }
+}
+
+pub fn clear_browser_autofill() {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: querying the interfaces the profile hides behind, then asking it to drop the autofill
+    // data. Both interfaces exist on every WebView2 runtime this ships against.
+    unsafe {
+        let Ok(webview) = webview.cast::<ICoreWebView2_13>() else {
+            return;
+        };
+
+        let Ok(profile) = webview.Profile() else {
+            return;
+        };
+
+        let Ok(profile) = profile.cast::<ICoreWebView2Profile2>() else {
+            return;
+        };
+
+        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL
+            | COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE;
+
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+
+        let _ = profile.ClearBrowsingData(kinds, &handler);
+    }
+}
