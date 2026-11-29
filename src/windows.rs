@@ -593,6 +593,35 @@ impl EnvironmentKey {
     }
 }
 
+/// Starts the browser process for the profile a window will use. Safe to call before any window
+/// exists; the constructor then reuses the environment.
+pub fn prewarm(params: &PhotinoInitParams) -> bool {
+    // SAFETY: the caller runs this on the thread that will pump the message loop. If that thread
+    // already uses another COM apartment, the environment would not be usable from the window
+    // thread, so leave the normal constructor to start it.
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        return false;
+    }
+
+    let key = EnvironmentKey::from_params(params);
+    let ready = ENVIRONMENT
+        .lock()
+        .ok()
+        .and_then(|slot| slot.0.as_ref().map(|(known, _)| known.serves(&key)))
+        .unwrap_or(false);
+    let pending = ENVIRONMENT_PENDING
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .is_some_and(|pending| pending.serves(&key));
+
+    if !ready && !pending {
+        request_environment(key);
+    }
+
+    true
+}
+
 /// The environment for one profile. A second window with the same needs reuses it instead of
 /// starting another browser environment.
 struct EnvironmentSlot(Option<(EnvironmentKey, ICoreWebView2Environment)>);

@@ -329,6 +329,51 @@ mod platform {
         /// Whether destroying this window ends the process. The window that pumps the main loop
         /// owns it; a popup or a floating button does not.
         pub owns_loop: bool,
+        /// The browser profile this window uses, which is also its `WebContext`.
+        pub context_key: String,
+    }
+
+    /// One browser profile: a WebKit context, the data manager behind it and the schemes already
+    /// registered on it. Windows with the same profile share this entry.
+    struct ContextEntry {
+        context: webkit2gtk::WebContext,
+        /// Kept alive for as long as the context exists.
+        _data: Option<webkit2gtk::WebsiteDataManager>,
+        registered: std::collections::HashSet<String>,
+    }
+
+    fn make_context(key: &str) -> ContextEntry {
+        if key.is_empty() {
+            return ContextEntry {
+                context: webkit2gtk::WebContext::default()
+                    .unwrap_or_else(webkit2gtk::WebContext::new),
+                _data: None,
+                registered: std::collections::HashSet::new(),
+            };
+        }
+
+        let data = webkit2gtk::WebsiteDataManager::builder()
+            .base_data_directory(key)
+            .base_cache_directory(format!("{key}/cache"))
+            .build();
+        let context = webkit2gtk::WebContext::with_website_data_manager(&data);
+
+        ContextEntry {
+            context,
+            _data: Some(data),
+            registered: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The context for a profile, shared by every window that asks for the same one.
+    fn context_for(key: &str) -> webkit2gtk::WebContext {
+        CONTEXTS.with(|slot| {
+            slot.borrow_mut()
+                .entry(key.to_string())
+                .or_insert_with(|| make_context(key))
+                .context
+                .clone()
+        })
     }
 
     /// The callbacks the managed side hands over. They are copied out before each call, so a handler
@@ -359,10 +404,9 @@ mod platform {
         /// a GTK signal handler and a browser callback, and cleared afterwards.
         static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
 
-        /// The schemes this process answers. The web context is shared by every window, so a scheme
-        /// is registered once and every window is served by it.
-        static REGISTERED: RefCell<std::collections::HashSet<String>> =
-            RefCell::new(std::collections::HashSet::new());
+        /// The browser profile of every context, keyed by its folder (empty is the default one).
+        static CONTEXTS: RefCell<std::collections::HashMap<String, ContextEntry>> =
+            RefCell::new(std::collections::HashMap::new());
 
         /// What notifications are attributed to, and whether they are allowed.
         static NOTIFICATION_APP_ID: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -544,6 +588,17 @@ mod platform {
         );
     }
 
+    /// Initializes GTK and the profile's WebKit context before the window exists.
+    pub fn prewarm(params: &PhotinoInitParams) -> bool {
+        if gtk::init().is_err() {
+            return false;
+        }
+
+        let key = text(params.temporary_files_path).unwrap_or_default();
+        let _ = context_for(&key);
+        true
+    }
+
     pub fn create(params: &PhotinoInitParams) -> u64 {
         if gtk::init().is_err() {
             return 0;
@@ -632,8 +687,12 @@ mod platform {
 
         manager.register_script_message_handler("Photinointerop");
 
+        let context_key = text(params.temporary_files_path).unwrap_or_default();
+        let context = context_for(&context_key);
+
         let view: webkit2gtk::WebView = glib::Object::builder()
             .property("user-content-manager", &manager)
+            .property("web-context", &context)
             .build();
 
         // The page may draw its own title bar, so the context menu is the only one WebKitGTK still
@@ -876,6 +935,7 @@ mod platform {
                     fullscreen: params.full_screen != 0,
                     grant_permissions,
                     owns_loop: false,
+                    context_key,
                 },
             );
         });
@@ -2225,93 +2285,100 @@ mod platform {
             with_mut(|window| window.legacy_handler = Some(handler));
         }
 
-        let context = webkit2gtk::WebContext::default().expect("default web context");
+        let context_key = with(|window| window.context_key.clone()).unwrap_or_default();
 
-        for name in names.iter().filter(|name| !name.is_null()) {
-            let scheme = text(*name).unwrap_or_default();
+        CONTEXTS.with(|slot| {
+            let mut contexts = slot.borrow_mut();
+            let entry = contexts
+                .entry(context_key.clone())
+                .or_insert_with(|| make_context(&context_key));
 
-            if !REGISTERED.with(|slot| slot.borrow_mut().insert(scheme.clone())) {
-                continue;
-            }
+            for name in names.iter().filter(|name| !name.is_null()) {
+                let scheme = text(*name).unwrap_or_default();
 
-            context.register_uri_scheme(&scheme, move |request| {
-                let (rich, legacy) = match request.web_view().as_ref().and_then(id_of_view) {
-                    Some(id) => WINDOWS.with(|slot| {
-                        let windows = slot.borrow();
-                        let window = windows.get(&id);
-
-                        (
-                            window.and_then(|window| window.resource_handler),
-                            window.and_then(|window| window.legacy_handler),
-                        )
-                    }),
-                    None => (None, None),
-                };
-
-                let uri = request.uri().unwrap_or_default();
-                let method = request
-                    .http_method()
-                    .map(|method| method.to_string())
-                    .unwrap_or_else(|| "GET".into());
-
-                // A body is only there for methods that carry one; reading the whole stream is what
-                // the ABI expects, and it is small for the calls an interface makes.
-                let body: Vec<u8> = match request.http_body() {
-                    Some(stream) => {
-                        let mut buffer = Vec::new();
-                        let mut chunk = [0u8; 8192];
-
-                        loop {
-                            let read = stream
-                                .read(&mut chunk, None::<&gtk::gio::Cancellable>)
-                                .unwrap_or(0);
-
-                            if read <= 0 {
-                                break;
-                            }
-
-                            buffer.extend_from_slice(&chunk[..read as usize]);
-                        }
-
-                        buffer
-                    }
-                    None => Vec::new(),
-                };
-
-                let uri_c = CString::new(uri.as_bytes()).unwrap_or_default();
-                let method_c = CString::new(method.as_bytes()).unwrap_or_default();
-
-                let Some(rich) = rich else {
-                    // The managed side reads its arguments during the call only.
-                    let answer = legacy.map(|legacy| legacy(uri_c.as_ptr(), ptr::null()));
-                    finish_scheme(&request, answer.unwrap_or(ptr::null_mut()));
-                    return;
-                };
-
-                let id = next_resource_id();
-
-                // The managed side reads its arguments during the call only.
-                let answer = rich(
-                    id,
-                    uri_c.as_ptr(),
-                    method_c.as_ptr(),
-                    ptr::null(),
-                    body.as_ptr(),
-                    body.len(),
-                );
-
-                if answer.is_null() {
-                    // The managed side answers later; the request waits for it.
-                    DEFERRED.with(|slot| {
-                        slot.borrow_mut().insert(id, request.clone());
-                    });
-
-                    return;
+                if !entry.registered.insert(scheme.clone()) {
+                    continue;
                 }
 
-                finish_scheme(&request, answer);
-            });
-        }
+                entry.context.register_uri_scheme(&scheme, move |request| {
+                    let (rich, legacy) = match request.web_view().as_ref().and_then(id_of_view) {
+                        Some(id) => WINDOWS.with(|slot| {
+                            let windows = slot.borrow();
+                            let window = windows.get(&id);
+
+                            (
+                                window.and_then(|window| window.resource_handler),
+                                window.and_then(|window| window.legacy_handler),
+                            )
+                        }),
+                        None => (None, None),
+                    };
+
+                    let uri = request.uri().unwrap_or_default();
+                    let method = request
+                        .http_method()
+                        .map(|method| method.to_string())
+                        .unwrap_or_else(|| "GET".into());
+
+                    // A body is only there for methods that carry one; reading the whole stream is what
+                    // the ABI expects, and it is small for the calls an interface makes.
+                    let body: Vec<u8> = match request.http_body() {
+                        Some(stream) => {
+                            let mut buffer = Vec::new();
+                            let mut chunk = [0u8; 8192];
+
+                            loop {
+                                let read = stream
+                                    .read(&mut chunk, None::<&gtk::gio::Cancellable>)
+                                    .unwrap_or(0);
+
+                                if read <= 0 {
+                                    break;
+                                }
+
+                                buffer.extend_from_slice(&chunk[..read as usize]);
+                            }
+
+                            buffer
+                        }
+                        None => Vec::new(),
+                    };
+
+                    let uri_c = CString::new(uri.as_bytes()).unwrap_or_default();
+                    let method_c = CString::new(method.as_bytes()).unwrap_or_default();
+
+                    let Some(rich) = rich else {
+                        // The managed side reads its arguments during the call only.
+                        let answer = legacy.map(|legacy| legacy(uri_c.as_ptr(), ptr::null()));
+                        finish_scheme(&request, answer.unwrap_or(ptr::null_mut()));
+                        return;
+                    };
+
+                    let id = next_resource_id();
+
+                    // The managed side reads its arguments during the call only.
+                    let answer = rich(
+                        id,
+                        uri_c.as_ptr(),
+                        method_c.as_ptr(),
+                        ptr::null(),
+                        body.as_ptr(),
+                        body.len(),
+                    );
+
+                    if answer.is_null() {
+                        // The managed side answers later; the request waits for it.
+                        DEFERRED.with(|slot| {
+                            slot.borrow_mut().insert(id, request.clone());
+                        });
+
+                        return;
+                    }
+
+                    finish_scheme(&request, answer);
+                });
+            }
+        });
     }
 
     /// Answers one request, streaming a file when the answer names one.

@@ -16,10 +16,17 @@ A process can own several windows on every platform: each constructor returns an
 passes back with every call, and the window procedure, the delegate callbacks and the browser
 callbacks re-establish it while they run, so a call, a callback and a scheme answer always reach the
 window they belong to. Closing the window that pumps the message loop ends the process; closing any
-other window only closes that window. A window that shares its profile and custom schemes with an
-existing one reuses that WebView2 environment instead of starting another browser environment;
-WebView2 fixes the scheme list when a profile's environment is created, so a window that adds a new
-scheme needs its own `TemporaryFilesPath` on Windows.
+other window only closes that window.
+
+A profile is the browser data directory: cookies, cache and storage. Windows with the same
+`TemporaryFilesPath` share one profile and one WebView2 environment; setting a different path (or
+`IsolateBrowserProfile` on the managed side) gives a window its own. Linux and macOS implement the
+same split with a per-profile `WebContext` and `WKWebsiteDataStore`. On Windows, WebView2 fixes the
+custom scheme list when a profile's environment is created, so a window that adds a scheme no other
+window in that profile has needs its own profile.
+
+`AddBrowserArgument` / `SetBrowserArguments` expose WebView2's additional browser arguments without
+changing any default. They are Windows-only and must be set before the window is created.
 
 | Area | Linux | Windows | macOS |
 |---|---|---|---|
@@ -201,6 +208,13 @@ The environment is ready in about 6 ms because the browser process is already wa
 adds WebView2's own startup. After that, almost all of what is left is WebView2 creating the
 controller (~280 ms) and the page loading and running (~190 ms); both are outside this library.
 The managed side sees the first message 505-545 ms after `Main` starts.
+
+`PhotinoWindow.Prewarm(options)` starts the environment/context before any window exists, on every
+platform, so its startup overlaps with the rest of the app's initialization. The options must match
+the window that follows (profile, browser arguments and schemes). `WaitForClose` also warms the
+environment automatically once the final profile and scheme list are known; `PrewarmEnabled = false`
+turns that off. A window with custom schemes should call `Prewarm` after the schemes are registered,
+because WebView2 cannot add a scheme to a profile whose environment already exists.
 
 ## Licence
 

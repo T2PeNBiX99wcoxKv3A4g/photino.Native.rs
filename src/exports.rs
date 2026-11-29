@@ -25,6 +25,10 @@ mod unsupported {
         Scope
     }
 
+    pub fn prewarm(_params: &PhotinoInitParams) -> bool {
+        false
+    }
+
     pub fn create(_params: &PhotinoInitParams) -> u64 {
         0
     }
@@ -247,6 +251,20 @@ pub extern "C" fn Photino_ctor(params: *mut PhotinoInitParams) -> *mut c_void {
     // managed side's "has the window been created yet" test on a null pointer keeps working, and
     // every later call names the window it is about.
     id as usize as *mut c_void
+}
+
+/// Starts the browser environment/context for the settings in `params`, before a window exists.
+/// Returns 1 when this platform started (or already has) the usable environment.
+#[no_mangle]
+pub extern "C" fn Photino_Prewarm(params: *mut PhotinoInitParams) -> u8 {
+    if params.is_null() {
+        return 0;
+    }
+
+    // SAFETY: the managed side passes the struct it marshalled for this call.
+    let params = unsafe { &*params };
+
+    u8::from(host::prewarm(params))
 }
 
 #[no_mangle]

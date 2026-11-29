@@ -18,7 +18,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSCopying, NSData, NSDictionary, NSHTTPURLResponse,
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUInteger,
-    NSURLRequest, NSURL,
+    NSURLRequest, NSURL, NSUUID,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
@@ -28,7 +28,7 @@ use objc2_user_notifications::{
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
     WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration,
+    WKWebViewConfiguration, WKWebsiteDataStore,
 };
 
 use crate::*;
@@ -791,6 +791,28 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
+/// A stable identifier for a browser profile path. WebKit stores one website data store per UUID,
+/// so hashing the path keeps cookies and storage attached to the same profile across launches.
+fn profile_identifier(profile: &str) -> Retained<NSUUID> {
+    let mut first: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut second: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    for byte in profile.as_bytes() {
+        first ^= u64::from(*byte);
+        first = first.wrapping_mul(0x100_0000_01b3);
+        second ^= u64::from(*byte).wrapping_add(first);
+        second = second.wrapping_mul(0x100_0000_01b3);
+    }
+
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&first.to_be_bytes());
+    bytes[8..].copy_from_slice(&second.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    NSUUID::from_bytes(bytes)
+}
+
 /// The height of the main screen, so the top-left coordinates the managed side uses can be turned
 /// into the bottom-left ones Cocoa works in.
 fn screen_height(mtm: MainThreadMarker) -> f64 {
@@ -821,6 +843,23 @@ fn style_mask(resizable: bool, title_bar: bool) -> NSWindowStyleMask {
     }
 
     mask
+}
+
+/// Initializes the application and the profile's website data store before the window exists.
+pub fn prewarm(params: &PhotinoInitParams) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+
+    let _ = NSApplication::sharedApplication(mtm);
+
+    let profile = text(params.temporary_files_path).unwrap_or_default();
+    if !profile.is_empty() {
+        let identifier = profile_identifier(&profile);
+        let _ = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, mtm) };
+    }
+
+    true
 }
 
 pub fn create(params: &PhotinoInitParams) -> u64 {
@@ -914,6 +953,16 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     }
 
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+
+    // A profile path gives the window a persistent website data store of its own. WebKit identifies
+    // those stores by UUID, so the path is hashed into a stable one instead of creating a random
+    // store on every launch.
+    let profile = text(params.temporary_files_path).unwrap_or_default();
+    if !profile.is_empty() {
+        let identifier = profile_identifier(&profile);
+        let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, mtm) };
+        unsafe { configuration.setWebsiteDataStore(&store) };
+    }
 
     // Every scheme the constructor asked for is answered by a handler, registered before the web
     // view exists: WebKit only accepts a scheme handler on the configuration. The handler answers

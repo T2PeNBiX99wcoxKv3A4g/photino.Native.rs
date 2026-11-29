@@ -38,6 +38,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSObject",
     "NSFileHandle",
     "NSBundle",
+    "NSUUID",
 ] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
@@ -76,6 +77,7 @@ objc2-web-kit = { version = "0.3", features = [
     "WKPreferences",
     "WKURLSchemeHandler",
     "WKURLSchemeTask",
+    "WKWebsiteDataStore",
     "objc2-app-kit",
 ] }
 objc2-user-notifications = { version = "0.3", features = [
