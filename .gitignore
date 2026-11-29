@@ -6,3 +6,6 @@ target/
 
 # Local build-and-copy targets, machine specific
 build-and-copy.config.json
+
+# Libraries fetched from a release by build-and-copy
+.cache/

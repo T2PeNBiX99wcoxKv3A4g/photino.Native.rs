@@ -208,8 +208,9 @@ libraries through `rust_cdylib_build.yml` without touching the version.
 
 ## Build and copy
 
-`build-and-copy.ps1` and `build-and-copy.sh` do the build and put the library into the projects
-that vendor it, so a checkout does not need the `cp` above. Targets live in a JSON file, which
+`build-and-copy.ps1` and `build-and-copy.sh` take the libraries from a GitHub release and put them
+into the projects that vendor them, so a checkout needs no Rust toolchain at all: every tag of this
+repository carries `Photino.Native.dll`, `.so` and `.dylib`. Targets live in a JSON file, which
 keeps machine-specific paths out of the script:
 
 ```json
@@ -222,21 +223,18 @@ keeps machine-specific paths out of the script:
 ```
 
 Copy `build-and-copy.config.example.json` to `build-and-copy.config.json` and edit it; the local
-file is ignored by git, the example is committed. Every target gets every platform's library that can
-be found, under the name `Photino.NET` loads: the build just made here for this host, otherwise a
-cross build under `target/<triple>/`, otherwise the copy another target already carries. That last
-source is how a library built on its own platform, or downloaded from CI, reaches the other
-checkouts: put `Photino.Native.so` or `.dylib` into one target's `Libs` once and the script
-distributes it. A target whose copy already has the same bytes is skipped, so this can run on every
-build.
+file is ignored by git, the example is committed. The files are fetched into
+`.cache/release/<tag>/` first and copied afterwards, so every target ends up on the same release.
+A target whose copy already has the same bytes is skipped, so this can run on every build.
 
 ```
-pwsh ./build-and-copy.ps1                 # release
-pwsh ./build-and-copy.ps1 -Debug          # debug profile
-pwsh ./build-and-copy.ps1 -SkipBuild      # copy what target/ already holds
-pwsh ./build-and-copy.ps1 -WhatIf         # say what would be copied
-./build-and-copy.sh                       # the same on Linux and macOS
-./build-and-copy.sh --skip-build --dry-run
+pwsh ./build-and-copy.ps1                    # the latest release
+pwsh ./build-and-copy.ps1 -Tag v0.1.1        # a specific one
+pwsh ./build-and-copy.ps1 -SkipDownload      # copy what the cache already holds
+pwsh ./build-and-copy.ps1 -WhatIf            # say what would be fetched and copied
+pwsh ./build-and-copy.ps1 -Build             # this checkout's host library, unreleased changes
+./build-and-copy.sh                          # the same on Linux and macOS
+./build-and-copy.sh --tag v0.1.1 --dry-run
 ```
 
 ## Startup

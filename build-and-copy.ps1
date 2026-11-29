@@ -1,9 +1,13 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-Builds the Rust native layer and copies the libraries into the configured projects.
+Downloads the released native libraries and copies them into the configured projects.
 
 .DESCRIPTION
+The GitHub release is the source: the release workflow builds Photino.Native.dll (Windows), .so
+(Linux) and .dylib (macOS) for every tag, so a checkout needs neither a Rust toolchain nor a local
+build. The files are fetched first and copied afterwards, which keeps every target on one release.
+
 The targets come from a JSON config file, so this script contains no project paths or names.
 
 Create build-and-copy.config.json (git-ignored) from build-and-copy.config.example.json:
@@ -15,40 +19,57 @@ Create build-and-copy.config.json (git-ignored) from build-and-copy.config.examp
       ]
     }
 
-Every target gets every platform's library that can be found here, under the name Photino.NET
-loads:
+Every target gets every platform's library, under the name Photino.NET loads:
 
     <target>/<libsDirectory>/Photino.Native.dll    (Windows)
     <target>/<libsDirectory>/Photino.Native.so     (Linux)
     <target>/<libsDirectory>/Photino.Native.dylib  (macOS)
 
-A platform's library comes from the build just made here when it is this host, otherwise from a
-cross build under target/<triple>/, and otherwise from the copy another target already carries.
-That last source is what lets a library built on its own platform (or downloaded from CI) reach the
-other checkouts: drop it into one target once and this script distributes it.
-
 .PARAMETER Config
 Config file. Defaults to build-and-copy.config.json next to this script.
 
-.PARAMETER Debug
-Build the debug profile instead of release.
+.PARAMETER Tag
+Release to take the libraries from. Defaults to the latest release.
 
-.PARAMETER SkipBuild
-Copy what is already under target/ instead of running cargo again.
+.PARAMETER Repository
+owner/repo that publishes the release. Defaults to the origin remote of this checkout.
+
+.PARAMETER CacheDirectory
+Where the downloaded files are kept between runs. Defaults to .cache/release/<tag>.
+
+.PARAMETER SkipDownload
+Copy what is already in the cache directory instead of downloading it again.
+
+.PARAMETER Build
+Build the host platform's library from this checkout instead of downloading it, for changes that
+are not released yet. The other two platforms still come from the release.
+
+.PARAMETER Debug
+Build the debug profile instead of release. Only meaningful with -Build.
+
+.PARAMETER WhatIf
+Show what would be fetched and copied without writing anything.
 
 .EXAMPLE
 pwsh ./build-and-copy.ps1
 
 .EXAMPLE
-pwsh ./build-and-copy.ps1 -Debug -Config ./my-targets.json
+pwsh ./build-and-copy.ps1 -Tag v0.1.1
 
 .EXAMPLE
-pwsh ./build-and-copy.ps1 -SkipBuild -WhatIf
+pwsh ./build-and-copy.ps1 -Build
+
+.EXAMPLE
+pwsh ./build-and-copy.ps1 -SkipDownload -WhatIf
 #>
 param(
     [string]$Config = (Join-Path $PSScriptRoot 'build-and-copy.config.json'),
+    [string]$Tag = 'latest',
+    [string]$Repository = '',
+    [string]$CacheDirectory = '',
+    [switch]$SkipDownload,
+    [switch]$Build,
     [switch]$Debug,
-    [switch]$SkipBuild,
     [switch]$WhatIf
 )
 
@@ -56,6 +77,22 @@ $ErrorActionPreference = 'Stop'
 
 if (-not (Test-Path $Config)) {
     throw "Config not found: $Config. Copy build-and-copy.config.example.json to build-and-copy.config.json and edit it."
+}
+
+if (-not $Repository) {
+    $origin = $null
+    try { $origin = git -C $PSScriptRoot remote get-url origin 2>$null } catch { }
+
+    if ($origin -match 'github\.com[:/]+(?<owner>[^/]+)/(?<repo>[^/]+?)(?:\.git)?/?$') {
+        $Repository = "$($Matches.owner)/$($Matches.repo)"
+    }
+    else {
+        throw 'Could not work out the repository from the origin remote. Pass -Repository owner/repo.'
+    }
+}
+
+if (-not $CacheDirectory) {
+    $CacheDirectory = Join-Path $PSScriptRoot ".cache/release/$Tag"
 }
 
 $settings = Get-Content $Config -Raw | ConvertFrom-Json
@@ -68,25 +105,14 @@ $onMacOS = [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
 
 $hostPlatform = if ($onWindows) { 'Windows' } elseif ($onMacOS) { 'macOS' } else { 'Linux' }
 
-# One entry per platform, with the name cargo gives the file and the name Photino.NET loads.
+# One entry per platform: the file cargo builds, and the name the release and Photino.NET use.
 $platforms = @(
     [pscustomobject]@{ Name = 'Windows'; Built = 'photino_native.dll';      Deployed = 'Photino.Native.dll' }
     [pscustomobject]@{ Name = 'Linux';   Built = 'libphotino_native.so';    Deployed = 'Photino.Native.so' }
     [pscustomobject]@{ Name = 'macOS';   Built = 'libphotino_native.dylib'; Deployed = 'Photino.Native.dylib' }
 )
 
-$buildProfile = if ($Debug) { 'debug' } else { 'release' }
-$cargoArguments = if ($Debug) { @('build') } else { @('build', '--release') }
-
-if (-not $SkipBuild) {
-    Write-Host "Building the native layer ($buildProfile)..." -ForegroundColor Cyan
-    Push-Location $PSScriptRoot
-    try { cargo @cargoArguments } finally { Pop-Location }
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
-}
-
-# The targets are resolved first: the libraries another target already carries are one of the
-# places a platform's file can come from.
+# The targets are resolved first, so a broken config fails before anything is fetched.
 $targets = foreach ($target in $settings.targets) {
     $libs = if ($target.libsDirectory) { $target.libsDirectory } else { $libsDefault }
 
@@ -102,49 +128,77 @@ $targets = foreach ($target in $settings.targets) {
     [pscustomobject]@{ Name = $target.name; Directory = (Join-Path $app $libs) }
 }
 
+if ($Build) {
+    $profile = if ($Debug) { 'debug' } else { 'release' }
+    $cargoArguments = if ($Debug) { @('build') } else { @('build', '--release') }
+
+    Write-Host "Building the native layer ($profile)..." -ForegroundColor Cyan
+    Push-Location $PSScriptRoot
+    try { cargo @cargoArguments } finally { Pop-Location }
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+}
+
+if (-not (Test-Path $CacheDirectory) -and -not $WhatIf) {
+    New-Item -ItemType Directory -Force -Path $CacheDirectory | Out-Null
+}
+
+$releaseBase = if ($Tag -eq 'latest') {
+    "https://github.com/$Repository/releases/latest/download"
+}
+else {
+    "https://github.com/$Repository/releases/download/$Tag"
+}
+
+# Phase one: get every platform's file. A local build wins for the host, the release supplies the
+# rest, and -SkipDownload reuses whatever the cache already holds.
+$sources = @{}
 $missing = @()
 
 foreach ($platform in $platforms) {
-    $source = $null
+    if ($Build -and $platform.Name -eq $hostPlatform) {
+        $built = Join-Path $PSScriptRoot "target/$profile/$($platform.Built)"
 
-    # What was just built always wins for this host: it is the only source guaranteed to match the
-    # working tree, and a copy made a minute ago must not shadow it.
-    if ($platform.Name -eq $hostPlatform) {
-        $hostLibrary = Join-Path $PSScriptRoot "target/$buildProfile/$($platform.Built)"
-        if (-not (Test-Path $hostLibrary)) { throw "Library not found: $hostLibrary" }
-        $source = $hostLibrary
+        if (-not (Test-Path $built)) { throw "Library not found: $built" }
+
+        $sources[$platform.Name] = $built
+        continue
     }
-    else {
-        $candidates = [System.Collections.Generic.List[string]]::new()
 
-        # A cross build for another platform, such as a Linux .so made on a Windows host.
-        $targetRoot = Join-Path $PSScriptRoot 'target'
-        if (Test-Path $targetRoot) {
-            foreach ($triple in Get-ChildItem -Path $targetRoot -Directory) {
-                $cross = Join-Path $triple.FullName "$buildProfile/$($platform.Built)"
-                if (Test-Path $cross) { $candidates.Add($cross) }
-            }
-        }
+    $cached = Join-Path $CacheDirectory $platform.Deployed
 
-        # A copy another target already carries, which is how a library built on its own platform, or
-        # downloaded from CI, is shared with the rest.
-        foreach ($target in $targets) {
-            $existing = Join-Path $target.Directory $platform.Deployed
-            if (Test-Path $existing) { $candidates.Add($existing) }
-        }
-
-        if ($candidates.Count -eq 0) {
-            Write-Warning "No $($platform.Name) library to copy: build it on that platform, or put $($platform.Deployed) in one target's $libsDefault folder."
-            $missing += $platform.Name
+    if (-not $SkipDownload -and -not (Test-Path $cached)) {
+        if ($WhatIf) {
+            Write-Host "Would fetch $($platform.Deployed) from $Repository ($Tag)" -ForegroundColor DarkGray
             continue
         }
 
-        # The newest file is the most recently built or placed one; identical copies tie harmlessly.
-        $source = $candidates |
-            Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending |
-            Select-Object -First 1
+        Write-Host "Fetching $($platform.Deployed) from $Repository ($Tag)..." -ForegroundColor Cyan
+
+        try {
+            Invoke-WebRequest -Uri "$releaseBase/$($platform.Deployed)" -OutFile $cached -UseBasicParsing
+        }
+        catch {
+            Remove-Item -LiteralPath $cached -Force -ErrorAction SilentlyContinue
+            Write-Warning "No $($platform.Name) library in that release: $releaseBase/$($platform.Deployed)"
+            $missing += $platform.Name
+            continue
+        }
     }
 
+    if (-not (Test-Path $cached)) {
+        Write-Warning "No $($platform.Name) library in $CacheDirectory"
+        $missing += $platform.Name
+        continue
+    }
+
+    $sources[$platform.Name] = $cached
+}
+
+# Phase two: give every target the same files.
+foreach ($platform in $platforms) {
+    if (-not $sources.ContainsKey($platform.Name)) { continue }
+
+    $source = $sources[$platform.Name]
     $sourceHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
 
     foreach ($target in $targets) {
