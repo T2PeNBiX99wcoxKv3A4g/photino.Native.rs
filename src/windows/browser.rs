@@ -88,7 +88,14 @@ pub fn prewarm(params: &PhotinoInitParams) -> bool {
     // SAFETY: the caller runs this on the thread that will pump the message loop. If that thread
     // already uses another COM apartment, the environment would not be usable from the window
     // thread, so leave the normal constructor to start it.
+    // SAFETY: the caller runs this on the thread that will pump the message loop. WebView2 is a COM
+    // control, so that thread has to be in a single-threaded apartment; a console host whose main
+    // thread is MTA lands here, and this is the only place that says so.
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        trace(
+            "prewarm: the thread is not in a single-threaded apartment, so WebView2 cannot start \
+             (a console host needs [STAThread])",
+        );
         return false;
     }
 
@@ -492,9 +499,16 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
-    // SAFETY: the caller runs this on the thread that will pump the message loop.
+    // SAFETY: the caller runs this on the thread that will pump the message loop. WebView2 is a COM
+    // control and needs a single-threaded apartment; when the thread is MTA the window still opens,
+    // but no page ever arrives, so the failure is worth a line in the trace log.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            trace(
+                "create: the thread is not in a single-threaded apartment, so WebView2 will not start \
+                 (a console host needs [STAThread])",
+            );
+        }
 
         // The window does not exist yet, but everything below is about it; `center()` and the
         // browser attachment both find it through the scope.

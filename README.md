@@ -39,6 +39,7 @@ changing any default. They are Windows-only and must be set before the window is
 | Custom schemes, answered by managed code | done | done | done |
 | Notifications, and the click an action reports | done | done | done, bundled apps |
 | Maximized/minimized/restored callbacks | done | done | done |
+| Granting a page's permission requests, and changing that live | done | done | done |
 | Resizing from a web-drawn edge (`StartResizing`) | done | done | by hand |
 | Clearing the browser's autofill data | n/a | done | n/a |
 | Shell links (`CreateShortcut`, `ReadTarget`, `ReadAppUserModelId`) | n/a | done | n/a |
@@ -48,6 +49,18 @@ changing any default. They are Windows-only and must be set before the window is
 The Linux backend applies the browser flags the managed side passes — file access, web security,
 clipboard, media stream and autoplay, certificate errors and permission requests — to WebKitGTK
 settings, so a page does not have to behave differently from the Windows build.
+
+`GrantBrowserPermissions` answers the page's permission requests (camera, microphone, …) itself
+instead of leaving them to the browser: Windows sets WebView2's permission state to allow, macOS
+answers WKWebView's media capture request with a grant, and Linux allows the request WebKitGTK
+raises. `Photino_SetGrantBrowserPermissions` changes the flag on a window that already exists, and
+every later request follows it.
+
+The window has to be created on a single-threaded apartment (STA) thread on Windows: WebView2 is a
+COM control and refuses to start elsewhere, and the backend reports the failed
+`CoInitializeEx`/environment creation in the trace log. A GUI framework already puts its UI thread
+in an STA; a console host has to mark its entry point `[STAThread]`, since a .NET console's main
+thread is MTA by default.
 
 Full screen is a real full-screen window on every platform: Windows swaps a borderless
 `WS_POPUP` over the monitor instead of only maximizing, and `FullScreen` reads the live state
