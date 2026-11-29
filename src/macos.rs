@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_int;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use block2::{DynBlock, RcBlock};
@@ -51,28 +52,117 @@ struct Callbacks {
     web_message: Option<MessageCallback>,
 }
 
-static CALLBACKS: Mutex<Option<Callbacks>> = Mutex::new(None);
+static CALLBACKS: Mutex<Option<std::collections::HashMap<u64, Callbacks>>> = Mutex::new(None);
 static MAIN_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
-/// The id the constructor hands the managed side. This backend keeps one window per process, so
-/// there is one id; the multi-window state the other backends carry does not exist here yet.
-const WINDOW_ID: u64 = 1;
-
-/// Restores the window the thread was about; this backend has a single window, so nothing changes.
-pub struct Scope;
-
-/// Marks the window the managed side named as the one the code inside the scope is about.
-pub fn scope(_instance: *mut c_void) -> Scope {
-    Scope
+/// One window and what the calls about it remember.
+pub struct Window {
+    pub window: Retained<NSWindow>,
+    pub view: Retained<WKWebView>,
+    pub title: String,
+    pub zoom: c_int,
+    pub minimum: (c_int, c_int),
+    pub maximum: (c_int, c_int),
+    /// The zoomed (maximized) state the delegate last reported.
+    pub zoomed: bool,
+    /// Whether the page may open its own context menu.
+    pub context_menu: bool,
+    /// The handler that answers this window's scheme requests; the constructor's handler is the
+    /// fallback while none has been set.
+    pub resource_handler: Option<ResourceRequestCallback>,
+    pub legacy_handler: Option<ResourceCallback>,
+    /// Whether closing this window ends the process.
+    pub owns_loop: bool,
 }
 
+/// The id the next window gets. The managed side keeps it as its native instance, so it is never 0.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
-    static WEBVIEW: RefCell<Option<Retained<WKWebView>>> = const { RefCell::new(None) };
-    static TITLE: RefCell<String> = const { RefCell::new(String::new()) };
-    static ZOOM: std::cell::Cell<c_int> = const { std::cell::Cell::new(100) };
-    static MINIMUM: std::cell::Cell<(c_int, c_int)> = const { std::cell::Cell::new((0, 0)) };
-    static MAXIMUM: std::cell::Cell<(c_int, c_int)> = const { std::cell::Cell::new((0, 0)) };
+    /// The windows this thread owns, keyed by the id the constructor hands the managed side.
+    static WINDOWS: RefCell<std::collections::HashMap<u64, Window>> =
+        RefCell::new(std::collections::HashMap::new());
+
+    /// The window the code running on this thread is about: set for the duration of an export, a
+    /// delegate callback and a browser callback, and cleared afterwards.
+    static ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+
+    /// The message handler of every window, by the content controller it was installed on, so a
+    /// script message finds the window that sent it.
+    static CONTROLLERS: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Restores the window the thread was about when the scope was opened.
+pub struct Scope(Option<u64>);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Marks the window the managed side named as the one the code inside the scope is about.
+pub fn scope(instance: *mut c_void) -> Scope {
+    let id = instance as u64;
+    let previous = ACTIVE.with(|slot| slot.replace((id != 0).then_some(id)));
+    Scope(previous)
+}
+
+/// The same, for a callback that knows the window's id rather than the pointer.
+fn scope_id(id: u64) -> Scope {
+    let previous = ACTIVE.with(|slot| slot.replace(Some(id)));
+    Scope(previous)
+}
+
+/// The window this thread is about.
+fn active() -> Option<u64> {
+    ACTIVE.with(|slot| slot.get())
+}
+
+fn with<R>(work: impl FnOnce(&Window) -> R) -> Option<R> {
+    let id = active()?;
+    WINDOWS.with(|slot| slot.borrow().get(&id).map(work))
+}
+
+fn with_mut<R>(work: impl FnOnce(&mut Window) -> R) -> Option<R> {
+    let id = active()?;
+    WINDOWS.with(|slot| slot.borrow_mut().get_mut(&id).map(work))
+}
+
+/// The id of the window with this native window.
+fn id_of_window(window: &NSWindow) -> Option<u64> {
+    let asked = window as *const NSWindow as usize;
+
+    WINDOWS.with(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|(_, window)| Retained::as_ptr(&window.window) as usize == asked)
+            .map(|(id, _)| *id)
+    })
+}
+
+/// The id of the window whose web view this is.
+fn id_of_view(view: &WKWebView) -> Option<u64> {
+    let asked = view as *const WKWebView as usize;
+
+    WINDOWS.with(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|(_, window)| Retained::as_ptr(&window.view) as usize == asked)
+            .map(|(id, _)| *id)
+    })
+}
+
+/// The id of the window whose script message handler this controller belongs to.
+fn id_of_controller(controller: &WKUserContentController) -> Option<u64> {
+    let asked = std::ptr::from_ref(controller) as usize;
+
+    CONTROLLERS.with(|slot| {
+        slot.borrow()
+            .iter()
+            .find(|(known, _)| *known == asked)
+            .map(|(_, id)| *id)
+    })
 }
 
 fn on_main_thread() -> bool {
@@ -84,11 +174,11 @@ fn on_main_thread() -> bool {
 }
 
 fn window() -> Option<Retained<NSWindow>> {
-    WINDOW.with(|slot| slot.borrow().clone())
+    with(|window| window.window.clone())
 }
 
 fn webview() -> Option<Retained<WKWebView>> {
-    WEBVIEW.with(|slot| slot.borrow().clone())
+    with(|window| window.view.clone())
 }
 
 fn closing_allowed() -> bool {
@@ -107,10 +197,15 @@ fn on_web_message(message: &str) {
     }
 }
 
-/// A snapshot of the callbacks the managed side handed over; the lock is released before any of
-/// them runs, so a handler that registers another one cannot deadlock.
+/// A snapshot of one window's callbacks; the lock is released before any of them runs, so a handler
+/// that registers another one cannot deadlock.
 fn callbacks() -> Option<Callbacks> {
-    CALLBACKS.lock().ok().and_then(|guard| *guard)
+    let id = active()?;
+
+    CALLBACKS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|map| map.get(&id).copied()))
 }
 
 fn escape(value: &str) -> String {
@@ -158,11 +253,9 @@ define_class!(
 
     unsafe impl WKScriptMessageHandler for MessageHandler {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        unsafe fn received(
-            &self,
-            _controller: &WKUserContentController,
-            message: &WKScriptMessage,
-        ) {
+        unsafe fn received(&self, controller: &WKUserContentController, message: &WKScriptMessage) {
+            let _scope = id_of_controller(controller).map(scope_id);
+
             let body = message.body();
 
             if let Ok(text) = body.downcast::<NSString>() {
@@ -180,16 +273,27 @@ impl MessageHandler {
     }
 }
 
-/// The handler the constructor carried, for callers that have not switched to
-/// `Photino_SetResourceHandler`. This backend has one window, so one slot holds its handlers.
-static LEGACY_RESOURCE: Mutex<Option<ResourceCallback>> = Mutex::new(None);
-static RICH_RESOURCE: Mutex<Option<ResourceRequestCallback>> = Mutex::new(None);
-
 /// Stores the handler that answers the active window's scheme requests.
 pub fn set_resource_handler(handler: Option<ResourceRequestCallback>) {
-    if let Ok(mut slot) = RICH_RESOURCE.lock() {
-        *slot = handler;
-    }
+    with_mut(|window| window.resource_handler = handler);
+}
+
+/// The handlers of the window whose page made a scheme request.
+fn resource_handlers(
+    id: Option<u64>,
+) -> (Option<ResourceRequestCallback>, Option<ResourceCallback>) {
+    let Some(id) = id else {
+        return (None, None);
+    };
+
+    WINDOWS
+        .with(|slot| {
+            let windows = slot.borrow();
+            let window = windows.get(&id)?;
+
+            Some((window.resource_handler, window.legacy_handler))
+        })
+        .unwrap_or((None, None))
 }
 
 thread_local! {
@@ -212,8 +316,8 @@ define_class!(
 
     unsafe impl WKURLSchemeHandler for SchemeHandler {
         #[unsafe(method(webView:startURLSchemeTask:))]
-        unsafe fn start(&self, _web_view: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
-            answer(task);
+        unsafe fn start(&self, web_view: &WKWebView, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+            answer(id_of_view(web_view), task);
         }
 
         #[unsafe(method(webView:stopURLSchemeTask:))]
@@ -233,7 +337,9 @@ impl SchemeHandler {
 
 /// Reads a request back to managed code, copies the answer into an NSHTTPURLResponse, and frees
 /// everything managed code allocated for it.
-fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
+fn answer(window_id: Option<u64>, task: &ProtocolObject<dyn WKURLSchemeTask>) {
+    let _scope = window_id.map(scope_id);
+
     // SAFETY: the task and the request it returns are alive for the length of this call.
     let (id, url_c, method_c, headers_c, body) = unsafe {
         let request = task.request();
@@ -275,11 +381,9 @@ fn answer(task: &ProtocolObject<dyn WKURLSchemeTask>) {
         )
     };
 
-    let rich = RICH_RESOURCE.lock().ok().and_then(|slot| *slot);
+    let (rich, legacy) = resource_handlers(window_id);
 
     let Some(rich) = rich else {
-        let legacy = LEGACY_RESOURCE.lock().ok().and_then(|slot| *slot);
-
         let answer = match legacy {
             Some(legacy) => legacy(url_c.as_ptr(), headers_c.as_ptr()),
             None => std::ptr::null_mut(),
@@ -488,7 +592,9 @@ define_class!(
 
     unsafe impl NSWindowDelegate for WindowDelegate {
         #[unsafe(method(windowShouldClose:))]
-        fn should_close(&self, _sender: &NSWindow) -> bool {
+        fn should_close(&self, sender: &NSWindow) -> bool {
+            let _scope = id_of_window(sender).map(scope_id);
+
             closing_allowed()
         }
 
@@ -501,6 +607,8 @@ define_class!(
                 return;
             };
 
+            let _scope = id_of_window(&window).map(scope_id);
+
             let size = window.contentRectForFrameRect(window.frame()).size;
 
             if let Some(callback) = callbacks().and_then(|callbacks| callbacks.resized) {
@@ -510,8 +618,10 @@ define_class!(
             // AppKit has no "maximize", only zoom, so a change in that state is what the maximized
             // and restored callbacks report.
             let zoomed = window.isZoomed();
+            let was_zoomed =
+                with_mut(|window| std::mem::replace(&mut window.zoomed, zoomed)).unwrap_or(zoomed);
 
-            if ZOOMED.with(|slot| slot.replace(zoomed)) != zoomed {
+            if was_zoomed != zoomed {
                 let name: fn(&Callbacks) -> Option<VoidCallback> = if zoomed {
                     |callbacks| callbacks.maximized
                 } else {
@@ -525,14 +635,32 @@ define_class!(
         }
 
         #[unsafe(method(windowDidMiniaturize:))]
-        fn did_miniaturize(&self, _notification: &NSNotification) {
+        fn did_miniaturize(&self, notification: &NSNotification) {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+
+            let _scope = id_of_window(&window).map(scope_id);
+
             if let Some(callback) = callbacks().and_then(|callbacks| callbacks.minimized) {
                 callback();
             }
         }
 
         #[unsafe(method(windowDidDeminiaturize:))]
-        fn did_deminiaturize(&self, _notification: &NSNotification) {
+        fn did_deminiaturize(&self, notification: &NSNotification) {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+
+            let _scope = id_of_window(&window).map(scope_id);
+
             if let Some(callback) = callbacks().and_then(|callbacks| callbacks.restored) {
                 callback();
             }
@@ -547,6 +675,8 @@ define_class!(
                 return;
             };
 
+            let _scope = id_of_window(&window).map(scope_id);
+
             let (x, y) = window_position(&window);
 
             if let Some(callback) = callbacks().and_then(|callbacks| callbacks.moved) {
@@ -555,23 +685,65 @@ define_class!(
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
-        fn did_become_key(&self, _notification: &NSNotification) {
+        fn did_become_key(&self, notification: &NSNotification) {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+
+            let _scope = id_of_window(&window).map(scope_id);
+
             if let Some(callback) = callbacks().and_then(|callbacks| callbacks.focus_in) {
                 callback();
             }
         }
 
         #[unsafe(method(windowDidResignKey:))]
-        fn did_resign_key(&self, _notification: &NSNotification) {
+        fn did_resign_key(&self, notification: &NSNotification) {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+
+            let _scope = id_of_window(&window).map(scope_id);
+
             if let Some(callback) = callbacks().and_then(|callbacks| callbacks.focus_out) {
                 callback();
             }
         }
 
         #[unsafe(method(windowWillClose:))]
-        fn will_close(&self, _notification: &NSNotification) {
-            // SAFETY: the application is on the main thread with us.
-            NSApplication::sharedApplication(self.mtm()).stop(None);
+        fn will_close(&self, notification: &NSNotification) {
+            let window = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok());
+            let id = window.as_ref().and_then(|window| id_of_window(window));
+
+            let owns_loop = id
+                .and_then(|id| WINDOWS.with(|slot| slot.borrow_mut().remove(&id)))
+                .map(|window| window.owns_loop)
+                .unwrap_or(true);
+
+            if let Some(id) = id {
+                if let Ok(mut slot) = CALLBACKS.lock() {
+                    if let Some(map) = slot.as_mut() {
+                        map.remove(&id);
+                    }
+                }
+
+                CONTROLLERS.with(|slot| slot.borrow_mut().retain(|(_, known)| *known != id));
+            }
+
+            // Ending the application takes every window down, so only the window that pumps the
+            // main run loop does that; closing a popup only closes the popup.
+            if owns_loop {
+                // SAFETY: the application is on the main thread with us.
+                NSApplication::sharedApplication(self.mtm()).stop(None);
+            }
         }
     }
 );
@@ -639,18 +811,28 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         *slot = Some(std::thread::current().id());
     }
 
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+
+    // The window does not exist yet, but everything below is about it.
+    let _scope = scope_id(id);
+
     if let Ok(mut guard) = CALLBACKS.lock() {
-        *guard = Some(Callbacks {
-            closing: params.closing_handler,
-            focus_in: params.focus_in_handler,
-            focus_out: params.focus_out_handler,
-            resized: params.resized_handler,
-            moved: params.moved_handler,
-            maximized: params.maximized_handler,
-            restored: params.restored_handler,
-            minimized: params.minimized_handler,
-            web_message: params.web_message_received_handler,
-        });
+        guard
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(
+                id,
+                Callbacks {
+                    closing: params.closing_handler,
+                    focus_in: params.focus_in_handler,
+                    focus_out: params.focus_out_handler,
+                    resized: params.resized_handler,
+                    moved: params.moved_handler,
+                    maximized: params.maximized_handler,
+                    restored: params.restored_handler,
+                    minimized: params.minimized_handler,
+                    web_message: params.web_message_received_handler,
+                },
+            );
     }
 
     let title = text(params.title).unwrap_or_else(|| "Photino".into());
@@ -694,7 +876,6 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     });
 
     if params.min_width > 0 || params.min_height > 0 {
-        MINIMUM.with(|slot| slot.set((params.min_width.max(0), params.min_height.max(0))));
         window.setContentMinSize(NSSize::new(
             params.min_width.max(0) as f64,
             params.min_height.max(0) as f64,
@@ -702,7 +883,6 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     }
 
     if params.max_width > 0 || params.max_height > 0 {
-        MAXIMUM.with(|slot| slot.set((params.max_width.max(0), params.max_height.max(0))));
         window.setContentMaxSize(NSSize::new(
             params.max_width.max(0) as f64,
             params.max_height.max(0) as f64,
@@ -712,11 +892,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
 
     // Every scheme the constructor asked for is answered by a handler, registered before the web
-    // view exists: WebKit only accepts a scheme handler on the configuration.
-    if let Ok(mut slot) = LEGACY_RESOURCE.lock() {
-        *slot = params.custom_scheme_handler;
-    }
-
+    // view exists: WebKit only accepts a scheme handler on the configuration. The handler answers
+    // for the window whose page asked, so the constructor's one is kept with the window below.
     for name in params
         .custom_scheme_names
         .iter()
@@ -758,8 +935,6 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     // The interface may draw its own title bar, so a context menu WebKit adds by itself is the one
     // thing the page cannot suppress. The listener is installed once and reads a flag, so the
     // managed side can change it later without another load.
-    CONTEXT_MENU.with(|slot| slot.set(params.context_menu_enabled != 0));
-
     let menu = format!(
         "window.__photinoContextMenu = {};document.addEventListener('contextmenu', function (event) {{\
          if (!window.__photinoContextMenu) event.preventDefault(); }}, true);",
@@ -832,8 +1007,6 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         unsafe { webview.setPageZoom(params.zoom as f64 / 100.0) };
     }
 
-    ZOOM.with(|slot| slot.set(params.zoom.max(100)));
-
     HANDLERS.with(|slot| slot.borrow_mut().push(handler));
     DELEGATES.with(|slot| slot.borrow_mut().push(WindowDelegate::new(mtm)));
 
@@ -841,9 +1014,29 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     }
 
-    TITLE.with(|slot| *slot.borrow_mut() = title);
-    WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
-    WEBVIEW.with(|slot| *slot.borrow_mut() = Some(webview));
+    CONTROLLERS.with(|slot| {
+        slot.borrow_mut()
+            .push((Retained::as_ptr(&controller) as usize, id));
+    });
+
+    WINDOWS.with(|slot| {
+        slot.borrow_mut().insert(
+            id,
+            Window {
+                window: window.clone(),
+                view: webview.clone(),
+                title,
+                zoom: params.zoom.max(100),
+                minimum: (params.min_width.max(0), params.min_height.max(0)),
+                maximum: (params.max_width.max(0), params.max_height.max(0)),
+                zoomed: params.maximized != 0,
+                context_menu: params.context_menu_enabled != 0,
+                resource_handler: None,
+                legacy_handler: params.custom_scheme_handler,
+                owns_loop: false,
+            },
+        );
+    });
 
     if params.center_on_initialize != 0 {
         window.center();
@@ -869,7 +1062,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
 
-    WINDOW_ID
+    id
 }
 
 pub fn destroy() {
@@ -882,6 +1075,10 @@ pub fn run() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+
+    // The window that pumps the run loop owns it: the process ends when that window closes, and
+    // closing any other window only closes that window.
+    with_mut(|window| window.owns_loop = true);
 
     NSApplication::sharedApplication(mtm).run();
 }
@@ -957,7 +1154,7 @@ pub fn invoke(action: Action) {
 }
 
 pub fn set_title(title: &str) {
-    TITLE.with(|slot| *slot.borrow_mut() = title.to_string());
+    with_mut(|window| window.title = title.to_string());
 
     if let Some(window) = window() {
         window.setTitle(&NSString::from_str(title));
@@ -965,7 +1162,7 @@ pub fn set_title(title: &str) {
 }
 
 pub fn get_title() -> String {
-    TITLE.with(|slot| slot.borrow().clone())
+    with(|window| window.title.clone()).unwrap_or_default()
 }
 
 pub fn set_size(width: c_int, height: c_int) {
@@ -975,7 +1172,7 @@ pub fn set_size(width: c_int, height: c_int) {
 }
 
 pub fn set_min_size(width: c_int, height: c_int) {
-    MINIMUM.with(|slot| slot.set((width, height)));
+    with_mut(|window| window.minimum = (width, height));
 
     if let Some(window) = window() {
         window.setContentMinSize(NSSize::new(width as f64, height as f64));
@@ -983,7 +1180,7 @@ pub fn set_min_size(width: c_int, height: c_int) {
 }
 
 pub fn set_max_size(width: c_int, height: c_int) {
-    MAXIMUM.with(|slot| slot.set((width, height)));
+    with_mut(|window| window.maximum = (width, height));
 
     if let Some(window) = window() {
         window.setContentMaxSize(NSSize::new(width as f64, height as f64));
@@ -1150,7 +1347,7 @@ pub fn focus() {
 }
 
 pub fn set_zoom(zoom: c_int) {
-    ZOOM.with(|slot| slot.set(zoom));
+    with_mut(|window| window.zoom = zoom);
 
     if let Some(webview) = webview() {
         // SAFETY: setting the zoom of a live web view.
@@ -1159,7 +1356,7 @@ pub fn set_zoom(zoom: c_int) {
 }
 
 pub fn get_zoom() -> c_int {
-    ZOOM.with(|slot| slot.get())
+    with(|window| window.zoom).unwrap_or(100)
 }
 
 pub fn handle() -> *mut c_void {
@@ -1211,7 +1408,7 @@ pub fn set_transparent(transparent: bool) {
 }
 
 pub fn set_context_menu(enabled: bool) {
-    CONTEXT_MENU.with(|slot| slot.set(enabled));
+    with_mut(|window| window.context_menu = enabled);
 
     // The listener installed at document start reads this flag; setting it here makes the change
     // take effect on the page that is already loaded.
@@ -1315,8 +1512,12 @@ pub fn set_web_message_callback(callback: Option<MessageCallback>) {
 
 /// Replaces one callback, which the delegates read on the next event.
 fn update(change: impl FnOnce(&mut Callbacks)) {
+    let Some(id) = active() else {
+        return;
+    };
+
     if let Ok(mut guard) = CALLBACKS.lock() {
-        if let Some(callbacks) = guard.as_mut() {
+        if let Some(callbacks) = guard.as_mut().and_then(|map| map.get_mut(&id)) {
             change(callbacks);
         }
     }
@@ -1404,7 +1605,7 @@ pub fn start_resizing(hit_test: c_int) {
             height -= dy;
         }
 
-        let minimum = MINIMUM.with(|slot| slot.get());
+        let minimum = with(|window| window.minimum).unwrap_or((0, 0));
         rect.size = NSSize::new(
             width.max(minimum.0.max(1) as f64),
             height.max(minimum.1.max(1) as f64),
@@ -1522,9 +1723,7 @@ pub fn register_schemes(_names: &[*const c_char; 16], handler: Option<ResourceCa
     // The schemes were registered on the web view's configuration in create(): WebKit does not let
     // a scheme be added to a view that already exists. The handler belongs to this window.
     if let Some(handler) = handler {
-        if let Ok(mut slot) = LEGACY_RESOURCE.lock() {
-            *slot = Some(handler);
-        }
+        with_mut(|window| window.legacy_handler = Some(handler));
     }
 }
 
