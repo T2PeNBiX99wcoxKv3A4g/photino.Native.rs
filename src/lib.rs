@@ -377,7 +377,7 @@ mod platform {
             RefCell::new(std::collections::HashMap::new());
 
         /// The status icon and its menu, kept alive while the icon is shown.
-        static TRAY: RefCell<Option<(glib::Object, gtk::Menu)>> = const { RefCell::new(None) };
+        static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
 
 
     }
@@ -841,7 +841,7 @@ mod platform {
 
         // A tray icon requested while the app was starting can be built now that the toolkit is
         // up and this thread owns it.
-        build_pending_tray();
+        let _ = build_pending_tray();
 
         id
     }
@@ -1207,13 +1207,23 @@ mod platform {
             });
         }
 
-        // A status icon is a GTK object, so it is built on the thread that owns the toolkit. An app
-        // can ask for one while it is still starting, before that thread exists; the request then
-        // waits for the window and is built as it is created.
+        // An icon is a GTK object, so it is built on the thread that owns the toolkit. An app can ask
+        // for one while it is still starting, before that thread exists; the request then waits for
+        // the window and is built as it is created, so only a request from a thread that can reach
+        // the toolkit can answer whether the icon really appeared.
         if on_gtk_thread() {
-            build_pending_tray();
-        } else if gtk_thread_known() {
-            glib::MainContext::default().invoke(build_pending_tray);
+            return build_pending_tray();
+        }
+
+        if gtk_thread_known() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+
+            glib::MainContext::default().invoke(move || {
+                let _ = sender.send(build_pending_tray());
+            });
+
+            // The invoke above returned only once the closure had run, so the answer is already here.
+            return receiver.try_recv().unwrap_or(true);
         }
 
         true
@@ -1257,37 +1267,177 @@ mod platform {
             .is_some_and(|id| id == std::thread::current().id())
     }
 
-    /// Builds whatever tray request is waiting; called as the window is created, and whenever a
-    /// later request arrives on the toolkit's thread.
-    fn build_pending_tray() {
+    /// Builds whatever tray request is waiting; returns whether an icon really exists afterwards.
+    /// Called as the window is created, and whenever a later request arrives on the toolkit's thread.
+    fn build_pending_tray() -> bool {
         let Some(request) = TRAY_REQUEST.lock().ok().and_then(|mut slot| slot.take()) else {
-            return;
+            return false;
         };
 
-        let _ = build_tray(
+        build_tray(
             &request.tooltip,
             &request.icon_file,
             &request.menu,
             request.callback,
-        );
+        )
     }
 
+    /// The icon a desktop is showing, whichever protocol got it there.
+    struct Tray {
+        item: glib::Object,
+        /// Kept alive: the indicator exports it over D-Bus, and the status icon pops it up.
+        menu: gtk::Menu,
+        /// True for a StatusNotifierItem, false for GTK's own status icon.
+        indicator: bool,
+    }
+
+    /// Withdraws the icon; nothing happens when none is shown.
     fn hide_tray() {
         TRAY.with(|slot| {
-            if let Some((icon, _menu)) = slot.borrow_mut().take() {
-                let raw = icon.as_ptr() as *mut gtk::ffi::GtkStatusIcon;
+            let Some(tray) = slot.borrow_mut().take() else {
+                return;
+            };
 
-                // SAFETY: the object is a status icon, and this only hides it.
-                unsafe { gtk::ffi::gtk_status_icon_set_visible(raw, 0) };
+            // SAFETY: the object is the one this module created, and this only hides it. The menu goes
+            // with it: once the tray is dropped, nothing refers to the menu any more.
+            unsafe {
+                if tray.indicator {
+                    if let Some(api) = indicator_api() {
+                        (api.set_status)(tray.item.as_ptr() as *mut c_void, INDICATOR_PASSIVE);
+                    }
+                } else {
+                    gtk::ffi::gtk_status_icon_set_visible(
+                        tray.item.as_ptr() as *mut gtk::ffi::GtkStatusIcon,
+                        0,
+                    );
+                }
             }
+
+            drop(tray.menu);
         });
     }
 
+    /// Shows the icon where the desktop will actually display one.
+    ///
+    /// The StatusNotifierItem protocol comes first, because it is the only tray that exists under
+    /// Wayland: GTK's own status icon is X11-only and its Wayland build has no image widget at all.
+    /// The status icon stays as the fallback for a system without libayatana-appindicator.
     fn build_tray(tooltip: &str, icon_file: &str, menu: &str, callback: TrayCallback) -> bool {
+        hide_tray();
+
+        let menu_widget = build_menu(menu, callback);
+
+        if let Some(api) = indicator_api() {
+            if build_indicator(api, tooltip, icon_file, &menu_widget, callback) {
+                return true;
+            }
+        }
+
+        if !status_icon_supported() {
+            return false;
+        }
+
+        build_status_icon(tooltip, icon_file, menu_widget, callback)
+    }
+
+    /// One entry per line of the menu description, wired to the callback the managed side handed over.
+    fn build_menu(menu: &str, callback: TrayCallback) -> gtk::Menu {
+        let menu_widget = gtk::Menu::new();
+
+        for entry in parse_menu(menu) {
+            if entry.separator {
+                menu_widget.append(&gtk::SeparatorMenuItem::new());
+                continue;
+            }
+
+            let item = gtk::MenuItem::with_label(&entry.label);
+            let id = entry.id;
+
+            item.connect_activate(move |_| notify(callback, &id));
+            menu_widget.append(&item);
+        }
+
+        // A menu item starts hidden; the host exports whatever is visible, so an unshown menu would
+        // reach the bar empty.
+        menu_widget.show_all();
+
+        menu_widget
+    }
+
+    /// A StatusNotifierItem through libayatana-appindicator, which KDE, GNOME's extension and every
+    /// Wayland bar host speak. The icon has to be a name in the icon theme, not a path, so an
+    /// extracted file is installed into the user's hicolor theme first.
+    fn build_indicator(
+        api: &IndicatorApi,
+        tooltip: &str,
+        icon_file: &str,
+        menu: &gtk::Menu,
+        callback: TrayCallback,
+    ) -> bool {
         use glib::object::ObjectExt;
         use glib::translate::FromGlibPtrFull;
 
-        hide_tray();
+        let Some(id) = CString::new(tray_id()).ok() else {
+            return false;
+        };
+        let Some(icon) = CString::new(tray_icon_name(icon_file)).ok() else {
+            return false;
+        };
+
+        // SAFETY: the library builds the indicator on the toolkit's thread, which is where this runs.
+        let raw = unsafe { (api.new)(id.as_ptr(), icon.as_ptr(), INDICATOR_CATEGORY) };
+
+        if raw.is_null() {
+            return false;
+        }
+
+        let item: glib::Object =
+            unsafe { glib::Object::from_glib_full(raw as *mut glib::gobject_ffi::GObject) };
+
+        if let Ok(text) = CString::new(tooltip) {
+            // SAFETY: both strings live for the call; the library copies what it keeps.
+            unsafe {
+                (api.set_icon_full)(raw, icon.as_ptr(), text.as_ptr());
+
+                if let Some(set_title) = api.set_title {
+                    set_title(raw, text.as_ptr());
+                }
+            }
+        }
+
+        // SAFETY: the menu and the indicator outlive this call and are both kept in `TRAY`.
+        unsafe {
+            (api.set_menu)(raw, menu.as_ptr() as *mut c_void);
+            (api.set_status)(raw, INDICATOR_ACTIVE);
+        }
+
+        // A primary click only arrives as "activate" while a handler is connected; without one the
+        // library pops the menu instead, which is what the other hosts do anyway.
+        item.connect_local("activate", false, move |_| {
+            notify(callback, "default");
+            None
+        });
+
+        TRAY.with(|slot| {
+            *slot.borrow_mut() = Some(Tray {
+                item,
+                menu: menu.clone(),
+                indicator: true,
+            })
+        });
+
+        true
+    }
+
+    /// GTK's own status icon: an XEmbed tray, which only an X11 display can host.
+    fn build_status_icon(
+        tooltip: &str,
+        icon_file: &str,
+        menu_widget: gtk::Menu,
+        callback: TrayCallback,
+    ) -> bool {
+        use glib::object::ObjectExt;
+        use glib::translate::FromGlibPtrFull;
 
         // SAFETY: GTK constructs the icon on its own thread and hands over one reference.
         let raw = unsafe {
@@ -1311,21 +1461,6 @@ mod platform {
         if let Ok(text) = CString::new(tooltip) {
             // SAFETY: the string lives for the call; GTK copies it.
             unsafe { gtk::ffi::gtk_status_icon_set_tooltip_text(raw, text.as_ptr()) };
-        }
-
-        let menu_widget = gtk::Menu::new();
-
-        for entry in parse_menu(menu) {
-            if entry.separator {
-                menu_widget.append(&gtk::SeparatorMenuItem::new());
-                continue;
-            }
-
-            let item = gtk::MenuItem::with_label(&entry.label);
-            let id = entry.id;
-
-            item.connect_activate(move |_| notify(callback, &id));
-            menu_widget.append(&item);
         }
 
         icon.connect_local("activate", false, move |_| {
@@ -1356,9 +1491,205 @@ mod platform {
         // SAFETY: the same object created above.
         unsafe { gtk::ffi::gtk_status_icon_set_visible(raw, 1) };
 
-        TRAY.with(|slot| *slot.borrow_mut() = Some((icon, menu_widget)));
+        TRAY.with(|slot| {
+            *slot.borrow_mut() = Some(Tray {
+                item: icon,
+                menu: menu_widget,
+                indicator: false,
+            })
+        });
 
         true
+    }
+
+    /// True when the toolkit can host an XEmbed tray, which only an X11 display can.
+    ///
+    /// `GtkStatusIcon` creates the image widget it draws into only for an X11 display. Under Wayland
+    /// there is none, so every image update asks a null widget for its scale factor (a GLib critical)
+    /// and nothing is ever shown. The display is read from a window because Photino never opens the
+    /// process-wide default one.
+    fn status_icon_supported() -> bool {
+        WINDOWS.with(|slot| {
+            slot.borrow()
+                .values()
+                .next()
+                .map(|window| window.window.display().type_().name().to_string() == "GdkX11Display")
+                .unwrap_or(false)
+        })
+    }
+
+    /// The application id the indicator registers under, which also names its icon.
+    fn tray_id() -> String {
+        glib::prgname()
+            .map(|name| sanitize_id(&name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "photino-tray".to_string())
+    }
+
+    /// The theme icon name the indicator can show for this application.
+    ///
+    /// libayatana-appindicator resolves a name through the icon theme, not a path, and it has no
+    /// fallback that a bar would display, so a file the app extracted is installed into the user's
+    /// hicolor theme and that name is returned instead.
+    fn tray_icon_name(icon_file: &str) -> String {
+        const FALLBACK: &str = "application-x-executable";
+
+        if icon_file.is_empty() {
+            return FALLBACK.to_string();
+        }
+
+        let source = std::path::Path::new(icon_file);
+        if !source.is_file() {
+            return FALLBACK.to_string();
+        }
+
+        let name = tray_id();
+        let theme = glib::user_data_dir().join("icons").join("hicolor");
+        let apps = theme.join("256x256").join("apps");
+        let target = apps.join(format!("{name}.png"));
+
+        let installed = std::fs::create_dir_all(&apps).is_ok() && install_icon(source, &target);
+
+        if !installed && !target.is_file() {
+            return FALLBACK.to_string();
+        }
+
+        // A theme directory is only a theme with its index; hosts look the name up through it.
+        let index = theme.join("index.theme");
+        if !index.is_file() {
+            let _ = std::fs::copy("/usr/share/icons/hicolor/index.theme", &index);
+        }
+
+        refresh_icon_cache(&theme);
+
+        name
+    }
+
+    /// Copies the icon when it changed, so a rebuild that moved the icon is picked up.
+    fn install_icon(source: &std::path::Path, target: &std::path::Path) -> bool {
+        let same = match (std::fs::read(source), std::fs::read(target)) {
+            (Ok(new), Ok(old)) => new == old,
+            _ => false,
+        };
+
+        if same {
+            return true;
+        }
+
+        std::fs::copy(source, target).is_ok()
+    }
+
+    /// Rebuilds the GTK icon cache; a bar that reads the cache would otherwise keep the old icon.
+    fn refresh_icon_cache(theme: &std::path::Path) {
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(theme)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// A file-name-safe application id, which is also a valid icon name.
+    fn sanitize_id(value: &str) -> String {
+        value
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || *character == '-' || *character == '_')
+            .flat_map(|character| character.to_lowercase())
+            .collect()
+    }
+
+    /// `AppIndicatorStatus`: a passive indicator is withdrawn, an active one is shown.
+    const INDICATOR_PASSIVE: c_int = 0;
+    const INDICATOR_ACTIVE: c_int = 1;
+
+    /// `AppIndicatorCategory`: APPLICATION_STATUS, the category of an application's own icon.
+    const INDICATOR_CATEGORY: c_int = 0;
+
+    /// The part of libayatana-appindicator this uses, resolved at run time so a build needs neither
+    /// the library nor its headers, and a system without it simply falls back to GTK's status icon.
+    struct IndicatorApi {
+        new: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_void,
+        set_status: unsafe extern "C" fn(*mut c_void, c_int),
+        set_menu: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        set_icon_full: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+        set_title: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    }
+
+    /// The library, loaded once and kept for the life of the process because its objects outlive the
+    /// call that made them.
+    fn indicator_api() -> Option<&'static IndicatorApi> {
+        static API: std::sync::OnceLock<Option<IndicatorApi>> = std::sync::OnceLock::new();
+
+        API.get_or_init(|| {
+            // The Ayatana fork is the maintained one; distributions may still ship the original.
+            for library in ["libayatana-appindicator3.so.1", "libappindicator3.so.1"] {
+                let Ok(name) = CString::new(library) else {
+                    continue;
+                };
+
+                // SAFETY: the name is a valid C string and the handle stays loaded for the process.
+                let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) };
+
+                if handle.is_null() {
+                    continue;
+                }
+
+                // SAFETY: every symbol is used with the signature the library exports.
+                unsafe {
+                    let new = symbol(handle, "app_indicator_new");
+                    let set_status = symbol(handle, "app_indicator_set_status");
+                    let set_menu = symbol(handle, "app_indicator_set_menu");
+                    let set_icon_full = symbol(handle, "app_indicator_set_icon_full");
+
+                    if [new, set_status, set_menu, set_icon_full]
+                        .iter()
+                        .any(|symbol| symbol.is_null())
+                    {
+                        continue;
+                    }
+
+                    let set_title = symbol(handle, "app_indicator_set_title");
+
+                    return Some(IndicatorApi {
+                        new: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_void,
+                        >(new),
+                        set_status: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut c_void, c_int),
+                        >(set_status),
+                        set_menu: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut c_void, *mut c_void),
+                        >(set_menu),
+                        set_icon_full: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
+                        >(set_icon_full),
+                        set_title: if set_title.is_null() {
+                            None
+                        } else {
+                            Some(std::mem::transmute::<
+                                *mut c_void,
+                                unsafe extern "C" fn(*mut c_void, *const c_char),
+                            >(set_title))
+                        },
+                    });
+                }
+            }
+
+            None
+        })
+        .as_ref()
+    }
+
+    /// One exported function of an already loaded library.
+    unsafe fn symbol(handle: *mut c_void, name: &str) -> *mut c_void {
+        match CString::new(name) {
+            Ok(symbol) => unsafe { libc::dlsym(handle, symbol.as_ptr()) },
+            Err(_) => std::ptr::null_mut(),
+        }
     }
 
     pub fn register_hotkey(id: c_int, combination: &str, callback: HotkeyCallback) -> bool {
