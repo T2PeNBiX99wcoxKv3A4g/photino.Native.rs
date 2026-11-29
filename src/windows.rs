@@ -1078,7 +1078,7 @@ fn serve_resource(
                         header_text.push_str(&take_string(name));
                         header_text.push_str(": ");
                         header_text.push_str(&take_string(value));
-                        header_text.push_str("\\r\\n");
+                        header_text.push_str("\r\n");
                     }
 
                     let mut next = BOOL(0);

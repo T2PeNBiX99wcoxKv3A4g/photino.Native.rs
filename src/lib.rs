@@ -2344,12 +2344,26 @@ mod platform {
                         None => Vec::new(),
                     };
 
+                    // The request headers travel to managed code exactly like the response ones: one
+                    // "Name: value" per line. WebKit only exposes them since 2.36.
+                    let mut header_text = String::new();
+
+                    if let Some(headers) = request.http_headers() {
+                        headers.foreach(|name, value| {
+                            header_text.push_str(name);
+                            header_text.push_str(": ");
+                            header_text.push_str(value);
+                            header_text.push_str("\r\n");
+                        });
+                    }
+
                     let uri_c = CString::new(uri.as_bytes()).unwrap_or_default();
                     let method_c = CString::new(method.as_bytes()).unwrap_or_default();
+                    let headers_c = CString::new(header_text).unwrap_or_default();
 
                     let Some(rich) = rich else {
                         // The managed side reads its arguments during the call only.
-                        let answer = legacy.map(|legacy| legacy(uri_c.as_ptr(), ptr::null()));
+                        let answer = legacy.map(|legacy| legacy(uri_c.as_ptr(), headers_c.as_ptr()));
                         finish_scheme(&request, answer.unwrap_or(ptr::null_mut()));
                         return;
                     };
@@ -2361,7 +2375,7 @@ mod platform {
                         id,
                         uri_c.as_ptr(),
                         method_c.as_ptr(),
-                        ptr::null(),
+                        headers_c.as_ptr(),
                         body.as_ptr(),
                         body.len(),
                     );
