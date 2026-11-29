@@ -157,6 +157,11 @@ mod unsupported {
 
     pub fn reply_resource(_request_id: u64, _answer: *mut WebResourceResponse) {}
 
+    /// No page to suspend on a platform this build has no windows for.
+    pub fn set_page_suspended(_suspended: bool) -> u8 {
+        0
+    }
+
     pub fn set_tray_icon(
         _tooltip: &str,
         _icon_file: &str,
@@ -362,6 +367,18 @@ pub extern "C" fn Photino_NavigateToString(instance: *mut c_void, content: *cons
     let _scope = host::scope(instance);
 
     host::navigate_to_string(&string(content));
+}
+
+/// Drops the page's renderer while the window is out of sight (or brings it back), so an app that
+/// sits in the tray does not keep a whole interface in memory.
+///
+/// Returns 0 when the platform cannot do it, 1 when the page is frozen or still there, and 2 when a
+/// resume is loading the page again — the caller then has to wait for the page's next `ready`.
+#[no_mangle]
+pub extern "C" fn Photino_SetPageSuspended(instance: *mut c_void, suspended: u8) -> u8 {
+    let _scope = host::scope(instance);
+
+    host::set_page_suspended(suspended != 0)
 }
 
 #[no_mangle]

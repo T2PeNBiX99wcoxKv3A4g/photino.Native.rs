@@ -1187,6 +1187,11 @@ pub fn navigate_to_string(content: &str) {
     unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(content), None) };
 }
 
+/// macOS has no way to drop the page while keeping the window, so nothing is suspended here.
+pub fn set_page_suspended(_suspended: bool) -> u8 {
+    0
+}
+
 pub fn send_web_message(message: &str) {
     if on_main_thread() {
         if let Some(webview) = webview() {

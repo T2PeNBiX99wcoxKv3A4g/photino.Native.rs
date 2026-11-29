@@ -311,6 +311,11 @@ mod platform {
         pub window: gtk::Window,
         pub view: webkit2gtk::WebView,
         pub title: String,
+        /// The page this window last loaded, so it can be loaded again after the renderer was
+        /// dropped while the window was hidden. Empty when the page came from HTML rather than a URL.
+        pub url: String,
+        /// Whether the renderer was dropped: the next resume has to load `url` again.
+        pub page_dropped: bool,
         /// The handler that answers this window's scheme requests; the constructor's handler is the
         /// fallback while none has been set.
         pub resource_handler: Option<ResourceRequestCallback>,
@@ -899,9 +904,11 @@ mod platform {
             glib::Propagation::Proceed
         });
 
+        let start_url = text(params.start_url).unwrap_or_default();
+
         if let Some(start_string) = text(params.start_string) {
             view.load_html(&start_string, None);
-        } else if let Some(start_url) = text(params.start_url) {
+        } else if !start_url.is_empty() {
             view.load_uri(&start_url);
         }
 
@@ -926,6 +933,8 @@ mod platform {
                     window,
                     view,
                     title,
+                    url: start_url,
+                    page_dropped: false,
                     resource_handler: None,
                     legacy_handler: params.custom_scheme_handler,
                     state: (params.maximized != 0, params.minimized != 0),
@@ -983,11 +992,51 @@ mod platform {
     }
 
     pub fn navigate_to_url(url: &str) {
-        with(|window| window.view.load_uri(url));
+        with_mut(|window| {
+            window.url = url.to_string();
+            window.page_dropped = false;
+            window.view.load_uri(url);
+        });
     }
 
     pub fn navigate_to_string(content: &str) {
-        with(|window| window.view.load_html(content, None));
+        with_mut(|window| {
+            // A page loaded from HTML has no address to load again, so it is never dropped.
+            window.url.clear();
+            window.page_dropped = false;
+            window.view.load_html(content, None);
+        });
+    }
+
+    /// Drops the renderer while the window is out of sight, or loads the page again on the way back.
+    /// A dropped page costs nothing in the background; a resume costs one page load.
+    ///
+    /// Returns 0 when nothing was done, 1 when the page was dropped or is still there, and 2 when the
+    /// resume has to load it again (the caller has to wait for the page to report ready).
+    pub fn set_page_suspended(suspended: bool) -> u8 {
+        if suspended {
+            with_mut(|window| {
+                if window.url.is_empty() || window.page_dropped {
+                    return 0;
+                }
+
+                window.page_dropped = true;
+                window.view.terminate_web_process();
+                1
+            })
+            .unwrap_or(0)
+        } else {
+            with_mut(|window| {
+                if !window.page_dropped {
+                    return 1;
+                }
+
+                window.page_dropped = false;
+                window.view.load_uri(&window.url);
+                2
+            })
+            .unwrap_or(0)
+        }
     }
 
     pub fn send_web_message(message: &str) {

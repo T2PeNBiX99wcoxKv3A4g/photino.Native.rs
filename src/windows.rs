@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     ClearBrowsingDataCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, TrySuspendCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -1241,7 +1241,7 @@ fn create_controller(
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
                 let _ = controller.SetBounds(client);
-                let _ = controller.SetIsVisible(true);
+                // SAFETY: same as above.\n                let _ = unsafe { controller.SetIsVisible(true) };
 
                 let webview = controller.CoreWebView2()?;
 
@@ -1626,6 +1626,45 @@ pub fn navigate_to_string(content: &str) {
     // SAFETY: same as above.
     unsafe {
         let _ = webview.NavigateToString(&HSTRING::from(content));
+    }
+}
+
+/// Freezes the page while the window is out of sight, or lets it run again. A frozen WebView2 keeps
+/// the page and gives back its renderer memory; resuming needs no reload.
+pub fn set_page_suspended(suspended: bool) -> u8 {
+    let Some(controller) = controller() else {
+        return 0;
+    };
+    let Some(webview) = webview() else {
+        return 0;
+    };
+    let Ok(webview) = webview.cast::<ICoreWebView2_3>() else {
+        return 0;
+    };
+
+    if suspended {
+        // WebView2 only suspends a web view that is not visible; a hidden window does not tell it.
+        // SAFETY: the controller is alive for the call.
+        let _ = unsafe { controller.SetIsVisible(false) };
+
+        let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+
+        // SAFETY: the web view is alive for the call; WebView2 keeps the handler until it answers.
+        match unsafe { webview.TrySuspend(&handler) } {
+            Ok(()) => 1,
+            Err(_) => {
+                // Nothing was suspended, so the view has to stay visible for the next show.
+                // SAFETY: same as above.
+                let _ = unsafe { controller.SetIsVisible(true) };
+                0
+            }
+        }
+    } else {
+        // SAFETY: same as above.
+        let resumed = unsafe { webview.Resume().is_ok() };
+        // SAFETY: same as above.
+        let _ = unsafe { controller.SetIsVisible(true) };
+        u8::from(resumed)
     }
 }
 
