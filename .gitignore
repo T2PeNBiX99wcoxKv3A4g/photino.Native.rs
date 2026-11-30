@@ -1,5 +1,9 @@
 target/
 
+# The NuGet packaging project is built only to pack, never to run
+package/bin/
+package/obj/
+
 # Scratch from running a host application in the checkout
 .idea/
 **/.yafm-index.db
