@@ -100,6 +100,7 @@ mod unsupported {
     pub fn set_transparent(_transparent: bool) {}
     pub fn set_context_menu(_enabled: bool) {}
     pub fn set_dev_tools(_enabled: bool) {}
+    pub fn set_browser_accelerator_keys(_enabled: bool) {}
     pub fn set_grant_browser_permissions(_grant: bool) {}
     pub fn start_dragging() {}
     pub fn monitors(_callback: MonitorsCallback) {}

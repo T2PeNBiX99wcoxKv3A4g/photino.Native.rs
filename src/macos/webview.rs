@@ -255,6 +255,10 @@ pub fn set_dev_tools(enabled: bool) {
     }
 }
 
+/// WKWebView has no browser chrome, so there are no browser accelerators to turn off: Cmd+R and F5
+/// never reloaded this view to begin with.
+pub fn set_browser_accelerator_keys(_enabled: bool) {}
+
 pub fn clear_browser_autofill() {
     // WKWebView has no API that drops the saved form values; the managed side only asks on Windows.
 }

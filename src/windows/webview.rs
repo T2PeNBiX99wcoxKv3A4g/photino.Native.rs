@@ -4,8 +4,9 @@
 use super::*;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Profile2, ICoreWebView2_13,
-    ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+    ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Profile2,
+    ICoreWebView2Settings3, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_3,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
@@ -255,6 +256,24 @@ pub fn set_dev_tools(enabled: bool) {
     unsafe {
         if let Ok(settings) = webview.Settings() {
             let _ = settings.SetAreDevToolsEnabled(enabled);
+        }
+    }
+}
+
+/// Turns the browser's own keyboard shortcuts (F5, Ctrl+R, F12, Ctrl+P, …) on or off. The page keeps
+/// its own key handling; this only stops WebView2 from acting on them first.
+pub fn set_browser_accelerator_keys(enabled: bool) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: the copy above keeps the web view alive for this call. The switch sits on
+    // ICoreWebView2Settings3, which every runtime this ships against provides.
+    unsafe {
+        if let Ok(settings) = webview.Settings() {
+            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(enabled);
+            }
         }
     }
 }

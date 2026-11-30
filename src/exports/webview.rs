@@ -104,6 +104,27 @@ pub extern "C" fn Photino_GetDevToolsEnabled(instance: *mut c_void, enabled: *mu
 }
 
 #[no_mangle]
+pub extern "C" fn Photino_SetBrowserAcceleratorKeysEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
+    update_settings(|settings| settings.browser_accelerator_keys = enabled != 0);
+    host::set_browser_accelerator_keys(enabled != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetBrowserAcceleratorKeysEnabled(
+    instance: *mut c_void,
+    enabled: *mut u8,
+) {
+    let _scope = host::scope(instance);
+
+    flag(
+        setting(|settings| settings.browser_accelerator_keys),
+        enabled,
+    );
+}
+
+#[no_mangle]
 pub extern "C" fn Photino_SetZoom(instance: *mut c_void, zoom: c_int) {
     let _scope = host::scope(instance);
 

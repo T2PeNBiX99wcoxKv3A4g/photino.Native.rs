@@ -210,6 +210,7 @@ pub struct PhotinoInitParams {
     pub smooth_scrolling_enabled: u8,
     pub ignore_certificate_errors_enabled: u8,
     pub notifications_enabled: u8,
+    pub browser_accelerator_keys_enabled: u8,
 }
 
 fn text(value: *const c_char) -> Option<String> {
@@ -241,6 +242,7 @@ pub struct Settings {
     pub smooth_scrolling: bool,
     pub ignore_certificate_errors: bool,
     pub notifications: bool,
+    pub browser_accelerator_keys: bool,
 }
 
 static SETTINGS: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
@@ -260,6 +262,7 @@ pub fn store_settings(params: &PhotinoInitParams) {
         smooth_scrolling: params.smooth_scrolling_enabled != 0,
         ignore_certificate_errors: params.ignore_certificate_errors_enabled != 0,
         notifications: params.notifications_enabled != 0,
+        browser_accelerator_keys: params.browser_accelerator_keys_enabled != 0,
     };
 
     if let Ok(mut slot) = SETTINGS.lock() {

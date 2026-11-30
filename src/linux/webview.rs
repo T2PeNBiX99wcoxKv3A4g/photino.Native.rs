@@ -120,6 +120,10 @@ pub fn set_context_menu(enabled: bool) {
     with_mut(|window| window.context_menu = enabled);
 }
 
+/// WebKitGTK has no browser chrome, so there are no browser accelerators to turn off: F5 and Ctrl+R
+/// never reloaded this view to begin with.
+pub fn set_browser_accelerator_keys(_enabled: bool) {}
+
 /// Grants or stops granting the page's permission requests (camera, microphone, …) from now on.
 pub fn set_grant_browser_permissions(grant: bool) {
     with_mut(|window| window.grant_permissions = grant);

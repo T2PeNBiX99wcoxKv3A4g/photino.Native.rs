@@ -7,8 +7,9 @@ use std::sync::atomic::Ordering;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller2, ICoreWebView2Controller3,
     ICoreWebView2CustomSchemeRegistration, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs, COREWEBVIEW2_COLOR,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs,
+    ICoreWebView2Settings3, COREWEBVIEW2_COLOR, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
@@ -50,6 +51,7 @@ pub(crate) struct WebViewConfig {
     zoom: c_int,
     dev_tools: bool,
     context_menu: bool,
+    browser_accelerator_keys: bool,
     transparent: bool,
 }
 
@@ -316,6 +318,7 @@ fn create_controller(
         zoom,
         dev_tools,
         context_menu,
+        browser_accelerator_keys,
         transparent,
     } = config;
 
@@ -357,6 +360,11 @@ fn create_controller(
                     let _ = settings.SetIsScriptEnabled(true);
                     let _ = settings.SetIsWebMessageEnabled(true);
                     let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
+
+                    if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ =
+                            settings3.SetAreBrowserAcceleratorKeysEnabled(browser_accelerator_keys);
+                    }
                 }
 
                 if transparent {
@@ -682,6 +690,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             zoom: params.zoom,
             dev_tools: params.dev_tools_enabled != 0,
             context_menu: params.context_menu_enabled != 0,
+            browser_accelerator_keys: params.browser_accelerator_keys_enabled != 0,
             transparent: params.transparent != 0,
         };
         let width = if params.use_os_default_size != 0 {
