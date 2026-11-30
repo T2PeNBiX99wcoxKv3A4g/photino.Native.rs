@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.3.0..v0.3.1) - 2026-11-30
+
+### ⚙️ Miscellaneous Tasks
+
+- Keep the packaging build output out of the repo - ([1335ef1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1335ef1b3a65a91b22598e5a01f0dbc8dfec0661))
+
+
+## [0.3.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.2.1..v0.3.0) - 2026-11-30
+
+### ⛰️  Features
+
+- Publish the native libraries as Photino.Native.Rs - ([85f8cca](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/85f8cca3dcaaa9a3d880759bc59cbce7607ecbbc))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([3c99ca3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/3c99ca3774ac3eeec3e8e86004d9f5a26dc3253b))
+- Update version and update `CHANGELOG.md` - ([735824f](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/735824f77368133a1ad68c56e56f351a15ed20c2))
+
+
 ## [0.2.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.2.0..v0.2.1) - 2026-11-30
 
 ### 📚 Documentation
