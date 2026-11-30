@@ -12,6 +12,10 @@ Linux and Windows are running: Yet Another File Manager's picker window opens, l
 renders it and talks to the managed side over the same message bridge. macOS compiles and is
 wired, but has only been built by CI, never run.
 
+Every release ships one library per platform: `Photino.Native.dll`, `Photino.Native.so` and
+`Photino.Native.dylib`. The macOS file is a universal binary (`arm64` and `x86_64`), so an Intel
+Mac and an Apple Silicon one load the same file.
+
 A process can own several windows on every platform: each constructor returns an id the managed side
 passes back with every call, and the window procedure, the delegate callbacks and the browser
 callbacks re-establish it while they run, so a call, a callback and a scheme answer always reach the
