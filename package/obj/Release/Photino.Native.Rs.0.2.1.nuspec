@@ -1,0 +1,19 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+  <metadata>
+    <id>Photino.Native.Rs</id>
+    <version>0.2.1</version>
+    <authors>TryPhotino</authors>
+    <license type="expression">Apache-2.0</license>
+    <licenseUrl>https://licenses.nuget.org/Apache-2.0</licenseUrl>
+    <projectUrl>https://github.com/T2PeNBiX99wcoxkv3A4g/photino.Native.rs</projectUrl>
+    <description>Unofficial Rust implementation of the Photino native ABI (photino.Native.rs). Not the official Photino.Native and not a fork of it: an independent implementation that exports the same C ABI, so Photino.NET loads it unchanged.</description>
+    <repository type="git" url="https://github.com/T2PeNBiX99wcoxkv3A4g/photino.Native.rs" commit="3c99ca3774ac3eeec3e8e86004d9f5a26dc3253b" />
+  </metadata>
+  <files>
+    <file src="C:\Users\vycpjkfhweiqoyszx6gj\AppData\Local\Temp\opencode\pkgtest\native\Photino.Native.dll" target="runtimes\win-x64\native\Photino.Native.dll" />
+    <file src="C:\Users\vycpjkfhweiqoyszx6gj\AppData\Local\Temp\opencode\pkgtest\native\Photino.Native.so" target="runtimes\linux-x64\native\Photino.Native.so" />
+    <file src="C:\Users\vycpjkfhweiqoyszx6gj\AppData\Local\Temp\opencode\pkgtest\native\Photino.Native.dylib" target="runtimes\osx-x64\native\Photino.Native.dylib" />
+    <file src="C:\Users\vycpjkfhweiqoyszx6gj\AppData\Local\Temp\opencode\pkgtest\native\Photino.Native.dylib" target="runtimes\osx-arm64\native\Photino.Native.dylib" />
+  </files>
+</package>

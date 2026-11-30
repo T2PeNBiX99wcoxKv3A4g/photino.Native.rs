@@ -1,0 +1,13 @@
+G:\csharp\photino.Native.rs\package\bin\Release\net11.0\Photino.Native.Package.deps.json
+G:\csharp\photino.Native.rs\package\bin\Release\net11.0\Photino.Native.Package.dll
+G:\csharp\photino.Native.rs\package\bin\Release\net11.0\Photino.Native.Package.pdb
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.GeneratedMSBuildEditorConfig.editorconfig
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.AssemblyInfoInputs.cache
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.AssemblyInfo.cs
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.csproj.CoreCompileInputs.cache
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.sourcelink.json
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.dll
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\refint\Photino.Native.Package.dll
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino.Native.Package.pdb
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\ref\Photino.Native.Package.dll
+G:\csharp\photino.Native.rs\package\obj\Release\net11.0\Photino..FFA4BC73.Up2Date

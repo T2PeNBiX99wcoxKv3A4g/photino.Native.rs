@@ -16,6 +16,14 @@ Every release ships one library per platform: `Photino.Native.dll`, `Photino.Nat
 `Photino.Native.dylib`. The macOS file is a universal binary (`arm64` and `x86_64`), so an Intel
 Mac and an Apple Silicon one load the same file.
 
+The same files are published as the `Photino.Native.Rs` NuGet package, under
+`runtimes/<rid>/native/`, for a project that would rather restore them than copy them with
+`build-and-copy`.
+
+**It is not the official `Photino.Native` package, and it is not a fork of it.** The package carries
+this Rust implementation; it matches the official native library at the ABI only, never in code.
+`Photino.NET` loads either one, but they are different projects with different maintainers.
+
 A process can own several windows on every platform: each constructor returns an id the managed side
 passes back with every call, and the window procedure, the delegate callbacks and the browser
 callbacks re-establish it while they run, so a call, a callback and a scheme answer always reach the
