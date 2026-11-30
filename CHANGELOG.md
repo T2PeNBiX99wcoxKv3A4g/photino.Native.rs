@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.1.1..v0.2.0) - 2026-11-30
+
+### ⛰️  Features
+
+- Expose the browser's accelerator keys as a switch - ([83ebe7d](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/83ebe7d96ab583fbc8f601a68bce5e67b203728a))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([0ef8e41](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0ef8e413f16eaf4a41aef3dd30281df3941df068))
+- Update version and update `CHANGELOG.md` - ([1097603](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1097603ae8965e2df7f35606a7695693429939f0))
+
+## New Contributors ❤️
+
+* @github-actions[bot] made their first contribution
+
 ## [0.1.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.1.0..v0.1.1) - 2026-11-29
 
 ### ⚙️ Miscellaneous Tasks
