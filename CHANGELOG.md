@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.2.0..v0.2.1) - 2026-11-30
+
+### 📚 Documentation
+
+- Note the universal macOS library - ([0bf73ff](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0bf73ffb990109483cc35ae94507cf2318a8a180))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([21a83d2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/21a83d26a690616f3f10c67f752722f70ccce023))
+- Update version and update `CHANGELOG.md` - ([9a90254](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/9a902545914ad10ea269791b884b849514c3de44))
+
+
 ## [0.2.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.1.1..v0.2.0) - 2026-11-30
 
 ### ⛰️  Features
