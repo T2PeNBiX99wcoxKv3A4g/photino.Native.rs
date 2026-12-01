@@ -57,6 +57,31 @@ pub type NotificationIdCallback = extern "C" fn(c_int, *mut c_void);
 pub type NotificationActionCallback = extern "C" fn(c_int, c_int, *mut c_void);
 pub type NotificationInputCallback = extern "C" fn(c_int, *const c_char, *mut c_void);
 pub type NotificationDismissedCallback = extern "C" fn(c_int, u8, *mut c_void);
+/// Returns one of the `PERMISSION_*` states for the request.
+pub type PermissionCallback = extern "C" fn(u8, *const c_char, *mut c_void) -> u8;
+/// Reports the result of a script, already JSON when the engine gives JSON.
+pub type ScriptCallback = extern "C" fn(u8, *const c_char, *mut c_void);
+/// Reports the kind of process that failed.
+pub type ProcessFailedCallback = extern "C" fn(u8, *mut c_void);
+
+// The permission kinds both sides agree on.
+pub const PERMISSION_UNKNOWN: u8 = 0;
+pub const PERMISSION_MEDIA: u8 = 1;
+pub const PERMISSION_GEOLOCATION: u8 = 2;
+pub const PERMISSION_NOTIFICATIONS: u8 = 3;
+pub const PERMISSION_CLIPBOARD: u8 = 4;
+pub const PERMISSION_OTHER: u8 = 5;
+
+// What the application decided about a request.
+pub const PERMISSION_DEFAULT: u8 = 0;
+pub const PERMISSION_ALLOW: u8 = 1;
+pub const PERMISSION_DENY: u8 = 2;
+
+// The process kinds a failure can name.
+pub const PROCESS_UNKNOWN: u8 = 0;
+pub const PROCESS_RENDERER: u8 = 1;
+pub const PROCESS_GPU: u8 = 2;
+pub const PROCESS_UTILITY: u8 = 3;
 
 /// What the managed side hands over for the window, in the order the native side reads it.
 ///
@@ -104,6 +129,10 @@ pub struct PhotinoInitParams {
     pub content_loading_handler: Option<TextCallbackState>,
     pub content_loaded_handler: Option<TextCallbackState>,
     pub initial_content_loaded_handler: Option<TextCallbackState>,
+    /// The page asked for a permission; returns what the application decided.
+    pub permission_requested_handler: Option<PermissionCallback>,
+    /// A browser process failed.
+    pub process_failed_handler: Option<ProcessFailedCallback>,
 
     pub left: c_int,
     pub top: c_int,
@@ -332,6 +361,12 @@ pub extern "C" fn Photino_AbiRuntimeInfoSize() -> usize {
     std::mem::size_of::<PhotinoRuntimeInfo>()
 }
 
+/// The size of the notification request record.
+#[no_mangle]
+pub extern "C" fn Photino_AbiNotificationSize() -> usize {
+    std::mem::size_of::<PhotinoNotificationShowParams>()
+}
+
 /// The version of this native build.
 #[no_mangle]
 pub extern "C" fn Photino_GetNativeVersion() -> *mut c_char {
@@ -394,4 +429,18 @@ pub struct LayoutRegion {
     /// 0 top, 1 center, 2 bottom, 3 stretch.
     pub vertical_alignment: u8,
     pub _padding: [u8; 2],
+}
+
+/// What the managed side asks for when it shows a notification. `button_label` adds one button,
+/// and a non-empty `input_placeholder` adds a text field the reply reports.
+#[repr(C)]
+pub struct PhotinoNotificationShowParams {
+    pub size: u32,
+    pub abi_version: u32,
+    pub title: *const c_char,
+    pub body: *const c_char,
+    pub icon: *const c_char,
+    pub button_label: *const c_char,
+    pub input_placeholder: *const c_char,
+    pub input_button_label: *const c_char,
 }

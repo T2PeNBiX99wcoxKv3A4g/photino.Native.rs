@@ -70,6 +70,15 @@ pub fn set_initial_content_loaded_callback(callback: Option<TextCallbackState>) 
     update(|callbacks| callbacks.initial_content_loaded = callback);
 }
 
+pub fn set_permission_requested_callback(callback: Option<PermissionCallback>) {
+    update(|callbacks| callbacks.permission_requested = callback);
+}
+
+pub fn set_process_failed_callback(callback: Option<ProcessFailedCallback>) {
+    update(|callbacks| callbacks.process_failed = callback);
+}
+}
+
 /// Replaces one callback, which the delegates read on the next event.
 fn update(change: impl FnOnce(&mut Callbacks)) {
     let Some(id) = active() else {

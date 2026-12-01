@@ -272,6 +272,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     content_loading: params.content_loading_handler,
                     content_loaded: params.content_loaded_handler,
                     initial_content_loaded: params.initial_content_loaded_handler,
+                    permission_requested: params.permission_requested_handler,
+                    process_failed: params.process_failed_handler,
                 },
             );
     }

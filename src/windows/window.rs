@@ -643,3 +643,15 @@ pub fn monitors(callback: MonitorsCallback) {
         );
     }
 }
+
+/// Opens a URL in the user's default browser.
+pub fn open_external(url: &str) -> bool {
+    use windows::core::w;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // SAFETY: the call only starts the shell and returns at once.
+    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+
+    result.0 as isize > 32
+}

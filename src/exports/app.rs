@@ -155,7 +155,7 @@ pub extern "C" fn Photino_App_ShowNotification(
 
     let id = dispatch::next_notification_id();
 
-    match host::show_app_notification(id, &title, &body, &icon) {
+    match host::show_app_notification(id, &title, &body, &icon, "") {
         Ok(()) => id,
         Err(code) => code,
     }
@@ -192,4 +192,46 @@ pub extern "C" fn Photino_GetRuntimeInfo(out: *mut PhotinoRuntimeInfo) -> u8 {
     record.detail = alloc_string(&details.detail);
 
     1
+}
+
+/// Shows a notification with the options the managed side asked for. Returns the identifier, or
+/// one of the same negative reasons as `Photino_App_ShowNotification`.
+#[no_mangle]
+pub extern "C" fn Photino_App_ShowNotificationEx(
+    params: *const PhotinoNotificationShowParams,
+) -> c_int {
+    if params.is_null() {
+        return -1;
+    }
+
+    // SAFETY: the managed side passes the record it marshalled for this call.
+    let params = unsafe { &*params };
+
+    if !accepts(
+        params.size,
+        params.abi_version,
+        std::mem::size_of::<PhotinoNotificationShowParams>(),
+    ) {
+        return -1;
+    }
+
+    let title = string(params.title);
+    let body = string(params.body);
+    let icon = string(params.icon);
+    let button = string(params.button_label);
+
+    if title.is_empty() && body.is_empty() {
+        return -1;
+    }
+
+    if !dispatch::notifications_enabled() || !dispatch::is_running() {
+        return 0;
+    }
+
+    let id = dispatch::next_notification_id();
+
+    match host::show_app_notification(id, &title, &body, &icon, &button) {
+        Ok(()) => id,
+        Err(code) => code,
+    }
 }

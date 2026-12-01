@@ -11,6 +11,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::{ClearBrowsingDataCompletedHandler, TrySuspendCompletedHandler};
+use webview2_com::ExecuteScriptCompletedHandler;
 use windows::core::Interface;
 
 pub fn navigate_to_url(url: &str) {
@@ -374,4 +375,28 @@ pub fn open_dev_tools() -> bool {
 
     // SAFETY: the web view is alive for this call.
     unsafe { webview.OpenDevToolsWindow().is_ok() }
+}
+
+/// Runs a script and hands its result to `callback`, which runs on the loop thread.
+pub fn execute_script_async(script: &str, callback: ScriptCallback, state: *mut c_void) {
+    let Some(webview) = webview() else {
+        callback(0, std::ptr::null(), state);
+        return;
+    };
+
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(move |error, result| {
+        if error.is_ok() {
+            let units: Vec<u16> = result.encode_utf16().chain(std::iter::once(0)).collect();
+            callback(1, units.as_ptr() as *const c_char, state);
+        } else {
+            callback(0, std::ptr::null(), state);
+        }
+
+        Ok(())
+    }));
+
+    // SAFETY: the web view is alive for this call and keeps the handler until it answers.
+    unsafe {
+        let _ = webview.ExecuteScript(&HSTRING::from(script), &handler);
+    }
 }

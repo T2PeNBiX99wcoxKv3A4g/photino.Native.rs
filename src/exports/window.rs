@@ -642,3 +642,53 @@ pub extern "C" fn Photino_OpenDevTools(instance: *mut c_void) -> u8 {
 
     u8::from(host::open_dev_tools())
 }
+
+/// Swallows a script result when the managed side asked for none.
+extern "C" fn ignore_script_result(_success: u8, _result: *const c_char, _state: *mut c_void) {}
+
+/// Opens a URL in the user's default browser. Returns 1 when the platform started it.
+#[no_mangle]
+pub extern "C" fn Photino_OpenExternal(instance: *mut c_void, url: *const c_char) -> u8 {
+    let _scope = host::scope(instance);
+
+    u8::from(host::open_external(&string(url)))
+}
+
+/// Runs a script and reports its result through `callback`, which runs on the loop thread and
+/// is called exactly once: with success 0 when the script could not be started.
+#[no_mangle]
+pub extern "C" fn Photino_ExecuteScriptAsync(
+    instance: *mut c_void,
+    script: *const c_char,
+    callback: Option<ScriptCallback>,
+    state: *mut c_void,
+) {
+    let _scope = host::scope(instance);
+
+    let script = string(script);
+
+    match callback {
+        Some(callback) => host::execute_script_async(&script, callback, state),
+        None => host::execute_script_async(&script, ignore_script_result, ptr::null_mut()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetPermissionRequestedCallback(
+    instance: *mut c_void,
+    callback: Option<PermissionCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_permission_requested_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetProcessFailedCallback(
+    instance: *mut c_void,
+    callback: Option<ProcessFailedCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_process_failed_callback(callback);
+}

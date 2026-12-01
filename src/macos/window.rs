@@ -459,6 +459,14 @@ pub fn set_window_state(state: u8) {
     }
 }
 
+/// Opens a URL in the user's default browser.
+pub fn open_external(url: &str) -> bool {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .is_ok()
+}
+
 pub fn maximize() {
     if let Some(window) = window() {
         if !window.isZoomed() {

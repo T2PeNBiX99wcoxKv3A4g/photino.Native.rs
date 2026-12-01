@@ -204,7 +204,7 @@ fn show_notification_via_osascript(title: &str, body: &str) -> bool {
 }
 
 /// Shows a notification the application owns, reporting its events through the dispatcher.
-pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32> {
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> Result<(), i32> {
     let _ = icon;
 
     if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {

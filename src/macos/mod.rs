@@ -143,6 +143,8 @@ struct Callbacks {
     content_loading: Option<TextCallbackState>,
     content_loaded: Option<TextCallbackState>,
     initial_content_loaded: Option<TextCallbackState>,
+    permission_requested: Option<PermissionCallback>,
+    process_failed: Option<ProcessFailedCallback>,
 }
 
 static CALLBACKS: Mutex<Option<std::collections::HashMap<u64, Callbacks>>> = Mutex::new(None);
@@ -318,6 +320,34 @@ fn on_web_message(message: &str) {
             uri.as_ptr(),
             callbacks.state as *mut c_void,
         );
+    }
+}
+
+/// Asks the application what to do about a permission request.
+pub(crate) fn report_permission(kind: u8, origin: &str) -> u8 {
+    let Some(callbacks) = callbacks() else {
+        return PERMISSION_DEFAULT;
+    };
+
+    let Some(callback) = callbacks.permission_requested else {
+        return PERMISSION_DEFAULT;
+    };
+
+    let Ok(origin) = std::ffi::CString::new(origin) else {
+        return PERMISSION_DEFAULT;
+    };
+
+    callback(kind, origin.as_ptr(), callbacks.state as *mut c_void)
+}
+
+/// Reports a browser process that failed.
+pub(crate) fn report_process_failed(kind: u8) {
+    let Some(callbacks) = callbacks() else {
+        return;
+    };
+
+    if let Some(callback) = callbacks.process_failed {
+        callback(kind, callbacks.state as *mut c_void);
     }
 }
 
@@ -571,8 +601,9 @@ pub fn show_app_notification(
     title: &str,
     body: &str,
     icon: &str,
+    button: &str,
 ) -> Result<(), c_int> {
-    notifications::show_app(id, title, body, icon)
+    notifications::show_app(id, title, body, icon, button)
 }
 
 // Chromeless drag and resize regions are a Linux mechanism: AppKit starts its own move loop from

@@ -60,7 +60,7 @@ impl Notification {
 }
 
 /// Shows a notification the application owns, reporting its events through the dispatcher.
-pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32> {
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> Result<(), i32> {
     if !ENABLED.load(Ordering::Relaxed) {
         return Err(0);
     }
@@ -93,6 +93,11 @@ pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32>
     let mut notification = Notification::plain(title, body);
     notification.id = id;
     notification.image = icon;
+
+    if !button.is_empty() {
+        notification.button = button.to_string();
+        notification.action = "action".to_string();
+    }
 
     if show_toast(&app_id, &notification) {
         Ok(())

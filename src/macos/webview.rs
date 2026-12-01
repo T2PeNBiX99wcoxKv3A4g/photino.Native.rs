@@ -20,19 +20,32 @@ define_class!(
         unsafe fn media_capture(
             &self,
             web_view: &WKWebView,
-            _origin: &WKSecurityOrigin,
+            origin: &WKSecurityOrigin,
             _frame: &WKFrameInfo,
             _capture: WKMediaCaptureType,
             decision: &DynBlock<dyn Fn(WKPermissionDecision)>,
         ) {
             let _scope = id_of_view(web_view).map(scope_id);
 
-            // A window that does not grant is answered with the prompt WebKit would have shown for an
-            // unhandled request, so the user still decides.
-            let answer = if with(|window| window.grant_permissions).unwrap_or(false) {
-                WKPermissionDecision::Grant
-            } else {
-                WKPermissionDecision::Prompt
+            let origin_text = format!(
+                "{}://{}:{}",
+                origin.protocol().to_string(),
+                origin.host().to_string(),
+                origin.port()
+            );
+
+            // A window that grants nothing is answered with the prompt WebKit would have shown for
+            // an unhandled request, so the user still decides.
+            let answer = match report_permission(PERMISSION_MEDIA, &origin_text) {
+                PERMISSION_ALLOW => WKPermissionDecision::Grant,
+                PERMISSION_DENY => WKPermissionDecision::Deny,
+                _ => {
+                    if with(|window| window.grant_permissions).unwrap_or(false) {
+                        WKPermissionDecision::Grant
+                    } else {
+                        WKPermissionDecision::Prompt
+                    }
+                }
             };
 
             decision.call((answer,));
@@ -301,6 +314,13 @@ define_class!(
             },));
         }
 
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        unsafe fn did_terminate(&self, web_view: &WKWebView) {
+            let _scope = id_of_view(web_view).map(scope_id);
+
+            report_process_failed(PROCESS_RENDERER);
+        }
+
         #[unsafe(method(webView:didCommitNavigation:))]
         unsafe fn did_commit(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             let _scope = id_of_view(web_view).map(scope_id);
@@ -378,4 +398,38 @@ pub fn open_dev_tools() -> bool {
     unsafe { view.setInspectable(true) };
 
     false
+}
+
+/// Runs a script and hands its result to `callback`, which runs on the main thread. The result is
+/// the JSON the script produced, so the managed side sees the same shape as on the other engines.
+pub fn execute_script_async(script: &str, callback: ScriptCallback, state: *mut c_void) {
+    let Some(view) = webview() else {
+        callback(0, std::ptr::null(), state);
+        return;
+    };
+
+    let state = state as usize;
+    let wrapped = format!("JSON.stringify((function() {{ return ({script}); }})())");
+
+    let handler = block2::RcBlock::new(
+        move |result: *mut objc2::runtime::AnyObject, error: *mut objc2_foundation::NSError| {
+            if !error.is_null() || result.is_null() {
+                callback(0, std::ptr::null(), state as *mut c_void);
+                return;
+            }
+
+            // SAFETY: the completion handler hands over a live object for the length of the call.
+            let text = unsafe { (&*result).description() }.to_string();
+
+            match std::ffi::CString::new(text) {
+                Ok(text) => callback(1, text.as_ptr(), state as *mut c_void),
+                Err(_) => callback(0, std::ptr::null(), state as *mut c_void),
+            }
+        },
+    );
+
+    // SAFETY: the web view is alive and keeps the block until it answers.
+    unsafe {
+        view.evaluateJavaScript_completionHandler(&NSString::from_str(&wrapped), Some(&handler));
+    }
 }

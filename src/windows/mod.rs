@@ -180,6 +180,8 @@ struct Callbacks {
     content_loading: Option<TextCallbackState>,
     content_loaded: Option<TextCallbackState>,
     initial_content_loaded: Option<TextCallbackState>,
+    permission_requested: Option<PermissionCallback>,
+    process_failed: Option<ProcessFailedCallback>,
 }
 
 /// The callbacks of every window, by the id the constructor handed out.
@@ -331,6 +333,36 @@ fn units(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Asks the application what to do about a permission request. Returns one of the
+/// `PERMISSION_*` states; `PERMISSION_DEFAULT` means the constructor's flag decides.
+pub(crate) fn report_permission(kind: u8, origin: &str) -> u8 {
+    let Some(callbacks) = callbacks() else {
+        return PERMISSION_DEFAULT;
+    };
+
+    let Some(callback) = callbacks.permission_requested else {
+        return PERMISSION_DEFAULT;
+    };
+
+    let origin = units(origin);
+
+    callback(
+        kind,
+        origin.as_ptr() as *const c_char,
+        callbacks.state as *mut c_void,
+    )
+}
+
+/// Reports a browser process that failed.
+pub(crate) fn report_process_failed(kind: u8) {
+    let Some(callbacks) = callbacks() else {
+        return;
+    };
+
+    if let Some(callback) = callbacks.process_failed {
+        callback(kind, callbacks.state as *mut c_void);
+    }
+}
 /// The address of the page a web view currently shows.
 pub(crate) fn source_of(webview: &ICoreWebView2) -> String {
     let mut uri = PWSTR::null();
@@ -1012,6 +1044,14 @@ pub fn set_initial_content_loaded_callback(callback: Option<TextCallbackState>) 
     update(|callbacks| callbacks.initial_content_loaded = callback);
 }
 
+pub fn set_permission_requested_callback(callback: Option<PermissionCallback>) {
+    update(|callbacks| callbacks.permission_requested = callback);
+}
+
+pub fn set_process_failed_callback(callback: Option<ProcessFailedCallback>) {
+    update(|callbacks| callbacks.process_failed = callback);
+}
+
 
 
 // The rest of the backend, one concern per file. Everything they expose is re-exported here, so the
@@ -1038,12 +1078,12 @@ pub use webview::{
     send_web_message, set_browser_accelerator_keys, set_context_menu, set_dev_tools,
     open_dev_tools, set_general_autofill, set_grant_browser_permissions, set_page_suspended,
     set_password_autosave, set_reputation_checking, set_status_bar, set_transparent, set_zoom,
-    set_zoom_enabled,
+    set_zoom_enabled, execute_script_async,
 };
 pub use window::{
     activate, center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,
     get_resizable, get_size, get_title, get_topmost, get_visible, get_window_state, handle, hide,
-    maximize, minimize, monitors, restore, screen_dpi, set_full_screen, set_icon_file,
+    maximize, minimize, monitors, open_external, restore, screen_dpi, set_full_screen, set_icon_file,
     set_max_size, set_maximized, set_min_size, set_minimized, set_position, set_resizable,
     set_size, set_title, set_topmost, set_window_state, show, start_dragging, start_resizing,
 };
@@ -1158,8 +1198,9 @@ pub fn show_app_notification(
     title: &str,
     body: &str,
     icon: &str,
+    button: &str,
 ) -> Result<(), c_int> {
-    notifications::show_app(id, title, body, icon)
+    notifications::show_app(id, title, body, icon, button)
 }
 
 pub fn set_tray_icon(

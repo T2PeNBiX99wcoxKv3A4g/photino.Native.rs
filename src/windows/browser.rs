@@ -9,12 +9,26 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2CustomSchemeRegistration, ICoreWebView2Environment,
     ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings8, COREWEBVIEW2_COLOR,
-    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
     ContentLoadingEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    ProcessFailedEventHandler,
 };
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -29,16 +43,75 @@ pub(super) fn forget(hwnd: HWND) {
     }
 }
 
-/// Answers a permission request the page made. Granting is the managed side's decision, per window; a
-/// window that does not grant leaves the request to WebView2's own prompt.
-fn grant_requested_permission(args: &ICoreWebView2PermissionRequestedEventArgs) {
-    if !with(|window| window.grant_permissions).unwrap_or(false) {
-        return;
-    }
+/// Answers a permission request the page made. The managed side decides per window; without a
+/// handler the constructor's flag decides, and a window that grants nothing leaves the request to
+/// WebView2's own prompt.
+fn requested_permission(args: &ICoreWebView2PermissionRequestedEventArgs) {
+    let mut raw = PWSTR::null();
+    let origin = if unsafe { args.Uri(&mut raw) }.is_ok() {
+        take_string(raw)
+    } else {
+        String::new()
+    };
 
     // SAFETY: the request and its arguments are alive for this callback.
+    let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND(0);
+    let kind = if unsafe { args.PermissionKind(&mut raw_kind) }.is_ok() { permission_kind(raw_kind) } else { PERMISSION_UNKNOWN };
+
+    let decision = match report_permission(kind, &origin) {
+        PERMISSION_DEFAULT => {
+            if with(|window| window.grant_permissions).unwrap_or(false) {
+                PERMISSION_ALLOW
+            } else {
+                PERMISSION_DEFAULT
+            }
+        }
+        decision => decision,
+    };
+
+    // SAFETY: same as above.
     unsafe {
-        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+        match decision {
+            PERMISSION_ALLOW => {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+            }
+            PERMISSION_DENY => {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The kind a WebView2 permission request names, in the values both sides share.
+fn permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> u8 {
+    if kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+        PERMISSION_MEDIA
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION {
+        PERMISSION_GEOLOCATION
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+        PERMISSION_NOTIFICATIONS
+    } else if kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ {
+        PERMISSION_CLIPBOARD
+    } else {
+        PERMISSION_OTHER
+    }
+}
+
+/// The kind a failed WebView2 process names, in the values both sides share.
+fn process_kind(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> u8 {
+    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+    {
+        PROCESS_RENDERER
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
+        PROCESS_GPU
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+    {
+        PROCESS_UTILITY
+    } else {
+        PROCESS_UNKNOWN
     }
 }
 
@@ -465,13 +538,30 @@ fn create_controller(
                         let _scope = id.map(scope_id);
 
                         if let Some(args) = args {
-                            grant_requested_permission(&args);
+                            requested_permission(&args);
                         }
 
                         Ok(())
                     }),
                 );
                 let _ = webview.add_PermissionRequested(&permission_handler, &mut permission_token);
+
+                // A renderer or the browser process itself can go away; the application decides
+                // whether to reload or to show a message.
+                let mut process_token = Default::default();
+                let process_handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                    let _scope = id.map(scope_id);
+
+                    if let Some(args) = args {
+                        let mut raw_kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                        if args.ProcessFailedKind(&mut raw_kind).is_ok() {
+                            report_process_failed(process_kind(raw_kind));
+                        }
+                    }
+
+                    Ok(())
+                }));
+                let _ = webview.add_ProcessFailed(&process_handler, &mut process_token);
 
                 // Top-level navigation: the managed side can refuse it, cancel it after the fact,
                 // and hear about the pages that come and go.
@@ -731,6 +821,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     content_loading: params.content_loading_handler,
                     content_loaded: params.content_loaded_handler,
                     initial_content_loaded: params.initial_content_loaded_handler,
+                    permission_requested: params.permission_requested_handler,
+                    process_failed: params.process_failed_handler,
                 },
             );
         }

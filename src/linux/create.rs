@@ -175,13 +175,54 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     webkit2gtk::WebViewExt::connect_permission_request(&view, move |_, request| {
         let _scope = scope_id(id);
 
-        if with(|window| window.grant_permissions).unwrap_or(grant_permissions) {
+        let kind = if request.is::<webkit2gtk::UserMediaPermissionRequest>()
+            || request.is::<webkit2gtk::DeviceInfoPermissionRequest>()
+        {
+            PERMISSION_MEDIA
+        } else if request.is::<webkit2gtk::GeolocationPermissionRequest>() {
+            PERMISSION_GEOLOCATION
+        } else if request.is::<webkit2gtk::NotificationPermissionRequest>() {
+            PERMISSION_NOTIFICATIONS
+        } else {
+            PERMISSION_OTHER
+        };
+
+        let origin = with(|window| window.view.uri())
+            .flatten()
+            .map(|uri| uri.to_string())
+            .unwrap_or_default();
+
+        let decision = match report_permission(kind, &origin) {
+            PERMISSION_DEFAULT => {
+                if with(|window| window.grant_permissions).unwrap_or(grant_permissions) {
+                    PERMISSION_ALLOW
+                } else {
+                    PERMISSION_DENY
+                }
+            }
+            decision => decision,
+        };
+
+        if decision == PERMISSION_ALLOW {
             webkit2gtk::PermissionRequestExt::allow(request);
         } else {
             webkit2gtk::PermissionRequestExt::deny(request);
         }
 
         true
+    });
+
+    // A renderer that crashes is reported to the application, which decides whether to reload.
+    view.connect_web_process_terminated(move |_, reason| {
+        let _scope = scope_id(id);
+
+        let kind = match reason {
+            webkit2gtk::WebProcessTerminationReason::Crashed
+            | webkit2gtk::WebProcessTerminationReason::ExceededMemoryLimit => PROCESS_RENDERER,
+            _ => PROCESS_UNKNOWN,
+        };
+
+        report_process_failed(kind);
     });
 
     if params.zoom > 0 {
@@ -214,6 +255,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 content_loading: params.content_loading_handler,
                 content_loaded: params.content_loaded_handler,
                 initial_content_loaded: params.initial_content_loaded_handler,
+                    permission_requested: params.permission_requested_handler,
+                    process_failed: params.process_failed_handler,
             },
         );
     });

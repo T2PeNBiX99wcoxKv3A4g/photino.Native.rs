@@ -409,6 +409,11 @@ pub fn set_window_state(state: u8) {
     }
 }
 
+/// Opens a URL in the user's default browser.
+pub fn open_external(url: &str) -> bool {
+    gtk::gio::AppInfo::launch_default_for_uri(url, None::<&gtk::gio::AppLaunchContext>).is_ok()
+}
+
 pub fn maximize() {
     set_maximized(true);
 }

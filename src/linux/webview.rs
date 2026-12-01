@@ -2,6 +2,7 @@
 // messages and the zoom level.
 
 use super::*;
+use javascriptcore::ValueExt;
 use webkit2gtk::WebViewExt;
 /// Initializes GTK and the profile's WebKit context before the window exists.
 pub fn prewarm(params: &PhotinoInitParams) -> bool {
@@ -158,4 +159,39 @@ pub fn open_dev_tools() -> bool {
     }
 
     true
+}
+
+/// Runs a script and hands its result to `callback`, which runs on the loop thread.
+pub fn execute_script_async(script: &str, callback: ScriptCallback, state: *mut c_void) {
+    let Some(view) = with(|window| window.view.clone()) else {
+        callback(0, std::ptr::null(), state);
+        return;
+    };
+
+    let state = state as usize;
+
+    webkit2gtk::WebViewExt::evaluate_javascript(
+        &view,
+        script,
+        None,
+        None,
+        None::<&gtk::gio::Cancellable>,
+        move |result| {
+            let Ok(value) = result else {
+                callback(0, std::ptr::null(), state as *mut c_void);
+                return;
+            };
+
+            let text = if value.is_string() {
+                value.to_str().to_string()
+            } else {
+                value.to_json(0).map(|json| json.to_string()).unwrap_or_default()
+            };
+
+            match std::ffi::CString::new(text) {
+                Ok(text) => callback(1, text.as_ptr(), state as *mut c_void),
+                Err(_) => callback(0, std::ptr::null(), state as *mut c_void),
+            }
+        },
+    );
 }

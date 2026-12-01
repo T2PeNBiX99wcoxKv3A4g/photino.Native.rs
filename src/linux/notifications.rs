@@ -86,13 +86,14 @@ pub fn show_notification_ex(
 }
 
 /// Shows a notification the application owns, reporting its events through the dispatcher.
-pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32> {
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> Result<(), i32> {
     if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {
         return Err(0);
     }
 
     let title = title.to_string();
     let body = body.to_string();
+    let button = button.to_string();
     let icon = if icon.is_empty() {
         NOTIFICATION_ICON
             .with(|slot| slot.borrow().clone())
@@ -115,6 +116,10 @@ pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32>
 
         if !icon.is_empty() {
             notification.icon(&icon);
+        }
+
+        if !button.is_empty() {
+            notification.action("default", &button);
         }
 
         let Ok(handle) = notification.show() else {
