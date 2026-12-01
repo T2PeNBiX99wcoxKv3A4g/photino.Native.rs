@@ -16,6 +16,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSCopying, NSData, NSDictionary, NSHTTPURLResponse, NSObject,
+    NSSet,
     NSObjectProtocol, NSPoint, NSSize, NSString, NSUInteger, NSURLRequest, NSURL, NSUUID,
 };
 use objc2_user_notifications::{
@@ -632,23 +633,6 @@ pub(crate) fn report_navigation_starting(uri: &str) -> bool {
     };
 
     let Some(callback) = callbacks.navigation_starting else {
-        return false;
-    };
-
-    let Ok(uri) = std::ffi::CString::new(uri) else {
-        return false;
-    };
-
-    callback(uri.as_ptr(), callbacks.state as *mut c_void) != 0
-}
-
-/// Asks the managed side whether it handled a request for a new window.
-pub(crate) fn report_new_window_requested(uri: &str) -> bool {
-    let Some(callbacks) = callbacks() else {
-        return false;
-    };
-
-    let Some(callback) = callbacks.new_window_requested else {
         return false;
     };
 

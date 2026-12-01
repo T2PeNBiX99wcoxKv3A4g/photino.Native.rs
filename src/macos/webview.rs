@@ -418,8 +418,8 @@ pub fn execute_script_async(script: &str, callback: ScriptCallback, state: *mut 
                 return;
             }
 
-            // SAFETY: the completion handler hands over a live object for the length of the call.
-            let text = unsafe { (&*result).description() }.to_string();
+            // SAFETY: the script is wrapped in JSON.stringify, so the result is an NSString.
+            let text = unsafe { (&*result.cast::<NSString>()).to_string() };
 
             match std::ffi::CString::new(text) {
                 Ok(text) => callback(1, text.as_ptr(), state as *mut c_void),

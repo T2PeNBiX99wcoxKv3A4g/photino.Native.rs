@@ -85,7 +85,9 @@ struct NotificationCallbacks {
     action_activated: Option<NotificationActionCallback>,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     input_activated: Option<NotificationInputCallback>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     dismissed: Option<NotificationDismissedCallback>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     failed: Option<NotificationIdCallback>,
     state: usize,
 }
@@ -444,6 +446,7 @@ pub fn notification_input(id: c_int, response: &str) {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn notification_dismissed(id: c_int, reason: u8) {
     let callbacks = NOTIFICATION_CALLBACKS
         .lock()
@@ -455,6 +458,7 @@ pub fn notification_dismissed(id: c_int, reason: u8) {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn notification_failed(id: c_int) {
     let callbacks = NOTIFICATION_CALLBACKS
         .lock()
