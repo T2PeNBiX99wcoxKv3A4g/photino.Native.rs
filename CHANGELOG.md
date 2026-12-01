@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.0..v0.5.1) - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(macos)* Remove the extra brace the callback setter insertion left - ([b91c6d6](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b91c6d6012fee341a80fbdecb187c694092d67b3))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([1fb5454](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1fb545491518f1c31292bb29ee6da71e318e9f68))
+- Update version and update `CHANGELOG.md` - ([e3c7b18](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/e3c7b18c89101945799e764a12f32f71812b99f6))
+
+
 ## [0.5.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.4.2..v0.5.0) - 2026-12-01
 
 ### ⛰️  Features
