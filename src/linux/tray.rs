@@ -2,6 +2,7 @@
 // the callback each entry reports through.
 
 use super::*;
+use glib::translate::{from_glib_none, ToGlibPtr};
 use std::ffi::CString;
 /// Adds the notification-area icon through GTK's status icon, which the toolkit still exposes
 /// in C even though its own bindings dropped it. The menu is "id=label" per line, with "-" for
@@ -244,7 +245,79 @@ fn build_indicator(
         })
     });
 
+    install_activate_filter(&format!("/org/ayatana/NotificationItem/{}", tray_id()), callback);
+
     true
+}
+
+/// The primary click on a StatusNotifierItem.
+///
+/// libayatana-appindicator 0.6.0 does not export the SNI Activate method, so a host's left click
+/// never reaches the indicator. The session connection GDBus caches for the process is the one the
+/// library exports on, so a filter there sees the call and reports it as a click.
+static TRAY_ACTIVATE: std::sync::Mutex<Option<(String, TrayCallback)>> =
+    std::sync::Mutex::new(None);
+
+static TRAY_ACTIVATE_FILTER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn install_activate_filter(path: &str, callback: TrayCallback) {
+    if let Ok(mut slot) = TRAY_ACTIVATE.lock() {
+        *slot = Some((path.to_string(), callback));
+    }
+
+    TRAY_ACTIVATE_FILTER.get_or_init(|| {
+        let Ok(connection) = gtk::gio::bus_get_sync(
+            gtk::gio::BusType::Session,
+            None::<&gtk::gio::Cancellable>,
+        ) else {
+            return;
+        };
+
+        // SAFETY: the filter stays on the process-wide connection for as long as it does, and it
+        // returns the message it was given.
+        unsafe {
+            gtk::gio::ffi::g_dbus_connection_add_filter(
+                connection.to_glib_none().0,
+                Some(activate_filter),
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    });
+}
+
+/// The D-Bus filter: sees an incoming SNI Activate for the tray and reports it as a click.
+unsafe extern "C" fn activate_filter(
+    _connection: *mut gtk::gio::ffi::GDBusConnection,
+    message: *mut gtk::gio::ffi::GDBusMessage,
+    incoming: glib::ffi::gboolean,
+    _user_data: *mut c_void,
+) -> *mut gtk::gio::ffi::GDBusMessage {
+    if incoming == 0 || message.is_null() {
+        return message;
+    }
+
+    let parsed: gtk::gio::DBusMessage = from_glib_none(message);
+
+    if parsed.message_type() != gtk::gio::DBusMessageType::MethodCall
+        || parsed.interface().as_deref() != Some("org.kde.StatusNotifierItem")
+        || !matches!(
+            parsed.member().as_deref(),
+            Some("Activate") | Some("SecondaryActivate")
+        )
+    {
+        return message;
+    }
+
+    let Some((expected, callback)) = TRAY_ACTIVATE.lock().ok().and_then(|slot| slot.clone()) else {
+        return message;
+    };
+
+    if parsed.path().as_deref() == Some(expected.as_str()) {
+        notify(callback, "default");
+    }
+
+    message
 }
 
 /// GTK's own status icon: an XEmbed tray, which only an X11 display can host.

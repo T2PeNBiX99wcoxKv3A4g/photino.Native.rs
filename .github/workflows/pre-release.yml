@@ -1,0 +1,48 @@
+name: Pre Release
+
+# A push to a dev branch builds the same three libraries and publishes the package as a
+# pre-release, so a fix can be tested before it reaches main.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "dev/**"
+    paths-ignore:
+      - 'README.md'
+      - 'NOTICE'
+      - 'LICENSE'
+      - '.gitignore'
+      - '.github/workflows/dependabot-auto-merge.yml'
+      - 'build-and-copy.config.json'
+
+permissions:
+  contents: write
+  # The release also publishes Photino.Native.Rs, the package that carries the three libraries.
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: T2PeNBiX99wcoxKv3A4g/Release-Workflows/.github/workflows/rust_cdylib_release.yml@main
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      version_file_path: ./Cargo.toml
+      version_keyword: version
+      set_version_max_matches: 1
+      lib_name: photino_native
+      deploy_prefix: Photino.Native
+      linux_dependencies: |
+        libwebkit2gtk-4.1-dev
+        libgtk-3-dev
+        libjavascriptcoregtk-4.1-dev
+      nuget_project: ./package/Photino.Native.Package.csproj
+      publish_github_packages: true
+      dotnet_version: '11.0.x'
+      commit_message: 'action: Update version and update `CHANGELOG.md`'
+      prerelease: true
