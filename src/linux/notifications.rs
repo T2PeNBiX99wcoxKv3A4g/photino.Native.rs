@@ -84,3 +84,60 @@ pub fn show_notification_ex(
 
     true
 }
+
+/// Shows a notification the application owns, reporting its events through the dispatcher.
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32> {
+    if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {
+        return Err(0);
+    }
+
+    let title = title.to_string();
+    let body = body.to_string();
+    let icon = if icon.is_empty() {
+        NOTIFICATION_ICON
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_default()
+    } else {
+        icon.to_string()
+    };
+    let app_id = NOTIFICATION_APP_ID
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_default();
+
+    // The call goes over D-Bus, which must not run on the GTK loop.
+    std::thread::spawn(move || {
+        let mut notification = notify_rust::Notification::new();
+        notification.summary(&title).body(&body);
+
+        if !app_id.is_empty() {
+            notification.appname(&app_id);
+        }
+
+        if !icon.is_empty() {
+            notification.icon(&icon);
+        }
+
+        let Ok(handle) = notification.show() else {
+            crate::dispatch::notification_failed(id);
+            return;
+        };
+
+        // The daemon reports the click on this thread, so the wait lives here.
+        let activated = std::sync::atomic::AtomicBool::new(false);
+
+        let _ = handle.wait_for_action(|pressed| {
+            activated.store(true, std::sync::atomic::Ordering::Release);
+            crate::dispatch::notification_activated(id);
+
+            if pressed != "default" {
+                crate::dispatch::notification_action(id, 0);
+            }
+        });
+
+        if !activated.load(std::sync::atomic::Ordering::Acquire) {
+            crate::dispatch::notification_dismissed(id, crate::abi::DISMISS_UNKNOWN);
+        }
+    });
+
+    Ok(())
+}

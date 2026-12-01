@@ -11,6 +11,15 @@ pub extern "C" fn Photino_ctor(params: *mut PhotinoInitParams) -> *mut c_void {
     // SAFETY: the managed side passes the struct it marshalled for this call.
     let params = unsafe { &*params };
 
+    // A record from a managed build that disagrees with this one is refused before it is read.
+    if !accepts(
+        params.size,
+        params.abi_version,
+        std::mem::size_of::<PhotinoInitParams>(),
+    ) {
+        return ptr::null_mut();
+    }
+
     store_settings(params);
 
     let id = host::create(params);
@@ -41,6 +50,14 @@ pub extern "C" fn Photino_Prewarm(params: *mut PhotinoInitParams) -> u8 {
 
     // SAFETY: the managed side passes the struct it marshalled for this call.
     let params = unsafe { &*params };
+
+    if !accepts(
+        params.size,
+        params.abi_version,
+        std::mem::size_of::<PhotinoInitParams>(),
+    ) {
+        return 0;
+    }
 
     u8::from(host::prewarm(params))
 }
@@ -337,7 +354,7 @@ pub extern "C" fn Photino_SetClosingCallback(
 #[no_mangle]
 pub extern "C" fn Photino_SetFocusInCallback(
     instance: *mut c_void,
-    callback: Option<VoidCallback>,
+    callback: Option<StateCallback>,
 ) {
     let _scope = host::scope(instance);
 
@@ -347,7 +364,7 @@ pub extern "C" fn Photino_SetFocusInCallback(
 #[no_mangle]
 pub extern "C" fn Photino_SetFocusOutCallback(
     instance: *mut c_void,
-    callback: Option<VoidCallback>,
+    callback: Option<StateCallback>,
 ) {
     let _scope = host::scope(instance);
 
@@ -355,7 +372,7 @@ pub extern "C" fn Photino_SetFocusOutCallback(
 }
 
 #[no_mangle]
-pub extern "C" fn Photino_SetMovedCallback(instance: *mut c_void, callback: Option<SizeCallback>) {
+pub extern "C" fn Photino_SetMovedCallback(instance: *mut c_void, callback: Option<SizeCallbackState>) {
     let _scope = host::scope(instance);
 
     host::set_moved_callback(callback);
@@ -364,7 +381,7 @@ pub extern "C" fn Photino_SetMovedCallback(instance: *mut c_void, callback: Opti
 #[no_mangle]
 pub extern "C" fn Photino_SetResizedCallback(
     instance: *mut c_void,
-    callback: Option<SizeCallback>,
+    callback: Option<SizeCallbackState>,
 ) {
     let _scope = host::scope(instance);
 
@@ -374,7 +391,7 @@ pub extern "C" fn Photino_SetResizedCallback(
 #[no_mangle]
 pub extern "C" fn Photino_SetMaximizedCallback(
     instance: *mut c_void,
-    callback: Option<VoidCallback>,
+    callback: Option<StateCallback>,
 ) {
     let _scope = host::scope(instance);
 
@@ -384,7 +401,7 @@ pub extern "C" fn Photino_SetMaximizedCallback(
 #[no_mangle]
 pub extern "C" fn Photino_SetRestoredCallback(
     instance: *mut c_void,
-    callback: Option<VoidCallback>,
+    callback: Option<StateCallback>,
 ) {
     let _scope = host::scope(instance);
 
@@ -394,7 +411,7 @@ pub extern "C" fn Photino_SetRestoredCallback(
 #[no_mangle]
 pub extern "C" fn Photino_SetMinimizedCallback(
     instance: *mut c_void,
-    callback: Option<VoidCallback>,
+    callback: Option<StateCallback>,
 ) {
     let _scope = host::scope(instance);
 
@@ -404,9 +421,175 @@ pub extern "C" fn Photino_SetMinimizedCallback(
 #[no_mangle]
 pub extern "C" fn Photino_SetWebMessageReceivedCallback(
     instance: *mut c_void,
-    callback: Option<MessageCallback>,
+    callback: Option<MessageCallbackState>,
 ) {
     let _scope = host::scope(instance);
 
     host::set_web_message_callback(callback);
+}
+
+// State and visibility. A window created with `show_on_initialize` false exists, has its page
+// loading, and is shown by `Photino_Show` when the application is ready.
+
+#[no_mangle]
+pub extern "C" fn Photino_Show(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
+    host::show();
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_Hide(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
+    host::hide();
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetVisible(instance: *mut c_void, visible: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(host::get_visible(), visible);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_Activate(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
+    host::activate();
+}
+
+/// One of the `STATE_*` values.
+#[no_mangle]
+pub extern "C" fn Photino_GetWindowState(instance: *mut c_void, state: *mut u8) {
+    let _scope = host::scope(instance);
+
+    if !state.is_null() {
+        unsafe { *state = host::get_window_state() };
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetWindowState(instance: *mut c_void, state: u8) {
+    let _scope = host::scope(instance);
+
+    host::set_window_state(state);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_Maximize(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
+    host::maximize();
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_Minimize(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
+    host::minimize();
+}
+
+/// The platform handle: HWND, GtkWidget* or NSWindow*, depending on where this runs.
+#[no_mangle]
+pub extern "C" fn Photino_GetWindowHandle(instance: *mut c_void) -> *mut c_void {
+    let _scope = host::scope(instance);
+
+    host::handle()
+}
+
+/// Starts the platform's own move loop for a window whose title bar is drawn by the page.
+#[no_mangle]
+pub extern "C" fn Photino_BeginWindowDrag(instance: *mut c_void) {
+    let _scope = host::scope(instance);
+
+    host::start_dragging();
+}
+
+/// Starts the platform's own resize loop for one edge, in the same order as the managed
+/// `PhotinoWindowHitTestCode`.
+#[no_mangle]
+pub extern "C" fn Photino_BeginWindowResize(instance: *mut c_void, edge: c_int) {
+    let _scope = host::scope(instance);
+
+    host::start_resizing(edge);
+}
+
+// Callbacks the managed side can still replace after the window exists.
+
+#[no_mangle]
+pub extern "C" fn Photino_SetClosedCallback(instance: *mut c_void, callback: Option<StateCallback>) {
+    let _scope = host::scope(instance);
+
+    host::set_closed_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetStateChangedCallback(
+    instance: *mut c_void,
+    callback: Option<StateChangedCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_state_changed_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetFullScreenChangedCallback(
+    instance: *mut c_void,
+    callback: Option<FlagsCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_full_screen_changed_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetNavigationStartingCallback(
+    instance: *mut c_void,
+    callback: Option<TextDecisionCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_navigation_starting_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetNewWindowRequestedCallback(
+    instance: *mut c_void,
+    callback: Option<TextDecisionCallback>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_new_window_requested_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetContentLoadingCallback(
+    instance: *mut c_void,
+    callback: Option<TextCallbackState>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_content_loading_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetContentLoadedCallback(
+    instance: *mut c_void,
+    callback: Option<TextCallbackState>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_content_loaded_callback(callback);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetInitialContentLoadedCallback(
+    instance: *mut c_void,
+    callback: Option<TextCallbackState>,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_initial_content_loaded_callback(callback);
 }

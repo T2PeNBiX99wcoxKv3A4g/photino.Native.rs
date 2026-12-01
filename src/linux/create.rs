@@ -80,14 +80,31 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
     // Connected even when the constructor carried no handler: the managed side can replace one
     // later with Photino_Set…Callback, and the slot is what each event reads.
-    manager.connect_script_message_received(Some("Photinointerop"), |_, result| {
-        if let Some(value) = result.js_value() {
-            let text = value.to_str();
-            if let Ok(message) = CString::new(text.as_bytes()) {
-                if let Some(callback) = callbacks().web_message {
-                    callback(message.as_ptr());
-                }
-            }
+    manager.connect_script_message_received(Some("Photinointerop"), move |_, result| {
+        let _scope = scope_id(id);
+
+        let Some(value) = result.js_value() else {
+            return;
+        };
+
+        let Some(callbacks) = Some(callbacks()).filter(|callbacks| callbacks.web_message.is_some())
+        else {
+            return;
+        };
+
+        let callback = callbacks.web_message.expect("checked above");
+        let text = value.to_str();
+        let uri = with(|window| window.view.uri())
+            .flatten()
+            .map(|uri| uri.to_string())
+            .unwrap_or_default();
+
+        if let (Ok(message), Ok(uri)) = (CString::new(text.as_bytes()), CString::new(uri)) {
+            callback(
+                message.as_ptr(),
+                uri.as_ptr(),
+                callbacks.state as *mut c_void,
+            );
         }
     });
 
@@ -179,6 +196,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         slot.borrow_mut().insert(
             id,
             Callbacks {
+                state: params.state as usize,
                 closing: params.closing_handler,
                 focus_in: params.focus_in_handler,
                 focus_out: params.focus_out_handler,
@@ -187,7 +205,15 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 maximized: params.maximized_handler,
                 restored: params.restored_handler,
                 minimized: params.minimized_handler,
+                closed: params.closed_handler,
+                state_changed: params.state_changed_handler,
+                full_screen_changed: params.full_screen_changed_handler,
                 web_message: params.web_message_received_handler,
+                navigation_starting: params.navigation_starting_handler,
+                new_window_requested: params.new_window_requested_handler,
+                content_loading: params.content_loading_handler,
+                content_loaded: params.content_loaded_handler,
+                initial_content_loaded: params.initial_content_loaded_handler,
             },
         );
     });
@@ -197,7 +223,9 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
         // The managed side returns 1 to keep the window open and 0 to let it close.
         match callbacks().closing {
-            Some(callback) if callback() != 0 => glib::Propagation::Stop,
+            Some(callback) if callback(callbacks().state as *mut c_void) != 0 => {
+                glib::Propagation::Stop
+            }
             _ => glib::Propagation::Proceed,
         }
     });
@@ -205,8 +233,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     window.connect_focus_in_event(move |_, _| {
         let _scope = scope_id(id);
 
-        if let Some(callback) = callbacks().focus_in {
-            callback();
+        if let Some(callbacks) = Some(callbacks()).filter(|callbacks| callbacks.focus_in.is_some()) {
+            (callbacks.focus_in.expect("checked above"))(callbacks.state as *mut c_void);
         }
 
         glib::Propagation::Proceed
@@ -215,8 +243,9 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     window.connect_focus_out_event(move |_, _| {
         let _scope = scope_id(id);
 
-        if let Some(callback) = callbacks().focus_out {
-            callback();
+        if let Some(callbacks) = Some(callbacks()).filter(|callbacks| callbacks.focus_out.is_some())
+        {
+            (callbacks.focus_out.expect("checked above"))(callbacks.state as *mut c_void);
         }
 
         glib::Propagation::Proceed
@@ -227,6 +256,10 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
     // the loop only for the window that owns it.
     window.connect_destroy(move |_| {
         let _scope = scope_id(id);
+
+        if let Some(callbacks) = Some(callbacks()).filter(|callbacks| callbacks.closed.is_some()) {
+            (callbacks.closed.expect("checked above"))(callbacks.state as *mut c_void);
+        }
 
         let owns_loop = WINDOWS
             .with(|slot| slot.borrow_mut().remove(&id))
@@ -248,13 +281,14 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         let (x, y) = (event.position().0, event.position().1);
         let (width, height) = (event.size().0 as i32, event.size().1 as i32);
         let stored = callbacks();
+        let state = stored.state as *mut c_void;
 
         if let Some(callback) = stored.moved {
-            callback(x, y);
+            callback(x, y, state);
         }
 
         if let Some(callback) = stored.resized {
-            callback(width, height);
+            callback(width, height, state);
         }
 
         false.into()
@@ -265,42 +299,121 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
         let _scope = scope_id(id);
 
-        let state = event.new_window_state();
-        let now_maximized = state.contains(WindowState::MAXIMIZED);
-        let now_minimized = state.contains(WindowState::ICONIFIED);
-        let fullscreen = state.contains(WindowState::FULLSCREEN);
+        let flags = event.new_window_state();
+        let now_maximized = flags.contains(WindowState::MAXIMIZED);
+        let now_minimized = flags.contains(WindowState::ICONIFIED);
+        let fullscreen = flags.contains(WindowState::FULLSCREEN);
 
-        let (was_maximized, was_minimized) = with_mut(|window| {
+        with_mut(|window| {
             window.fullscreen = fullscreen;
-            std::mem::replace(&mut window.state, (now_maximized, now_minimized))
-        })
-        .unwrap_or((false, false));
+            window.state = (now_maximized, now_minimized);
+        });
 
-        if now_maximized != was_maximized {
-            let callback = if now_maximized {
-                callbacks().maximized
-            } else {
-                callbacks().restored
-            };
-
-            if let Some(callback) = callback {
-                callback();
-            }
-        }
-
-        if now_minimized != was_minimized {
-            let callback = if now_minimized {
-                callbacks().minimized
-            } else {
-                callbacks().restored
-            };
-
-            if let Some(callback) = callback {
-                callback();
-            }
-        }
+        report_state();
 
         glib::Propagation::Proceed
+    });
+
+    // Top-level navigation: the managed side can refuse it, and hears about the pages that come
+    // and go. WebKitGTK reports a committed and a finished load for every document.
+    view.connect_decide_policy(move |_, decision, kind| {
+        use webkit2gtk::NavigationPolicyDecisionExt;
+
+        let _scope = scope_id(id);
+
+        if kind != webkit2gtk::PolicyDecisionType::NavigationAction {
+            return false;
+        }
+
+        let Some(decision) = decision.downcast_ref::<webkit2gtk::NavigationPolicyDecision>()
+        else {
+            return false;
+        };
+        let Some(action) = decision.navigation_action() else {
+            return false;
+        };
+        let Some(request) = action.request() else {
+            return false;
+        };
+        let Some(uri) = webkit2gtk::URIRequestExt::uri(&request) else {
+            return false;
+        };
+
+        let stored = callbacks();
+        let Some(callback) = stored.navigation_starting else {
+            return false;
+        };
+
+        let Ok(uri) = CString::new(uri.to_string()) else {
+            return false;
+        };
+
+        if callback(uri.as_ptr(), stored.state as *mut c_void) != 0 {
+            webkit2gtk::PolicyDecisionExt::ignore(decision);
+            return true;
+        }
+
+        false
+    });
+
+    view.connect_create(move |_, action| {
+        let _scope = scope_id(id);
+
+        let stored = callbacks();
+
+        if let (Some(callback), Some(request)) = (stored.new_window_requested, action.request()) {
+            if let Some(uri) = webkit2gtk::URIRequestExt::uri(&request) {
+                if let Ok(uri) = CString::new(uri.to_string()) {
+                    if callback(uri.as_ptr(), stored.state as *mut c_void) != 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // A window the page opens on its own is never created: the application decides.
+        None
+    });
+
+    view.connect_load_changed(move |view, event| {
+        let _scope = scope_id(id);
+
+        let stored = callbacks();
+        let state = stored.state as *mut c_void;
+        let uri = view
+            .uri()
+            .map(|uri| uri.to_string())
+            .unwrap_or_default();
+        let Ok(uri) = CString::new(uri) else {
+            return;
+        };
+
+        match event {
+            webkit2gtk::LoadEvent::Committed => {
+                if let Some(callback) = stored.content_loading {
+                    callback(uri.as_ptr(), state);
+                }
+            }
+            webkit2gtk::LoadEvent::Finished => {
+                let first = with_mut(|window| {
+                    let first = !window.initial_loaded;
+                    window.initial_loaded = true;
+                    first
+                })
+                .unwrap_or(false);
+
+                if let Some(callback) = stored.content_loaded {
+                    callback(uri.as_ptr(), state);
+                }
+
+                if first {
+                    if let Some(callback) = stored.initial_content_loaded {
+                        callback(uri.as_ptr(), state);
+                    }
+                }
+            }
+            _ => {}
+        }
     });
 
     let start_url = text(params.start_url).unwrap_or_default();
@@ -311,18 +424,22 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         view.load_uri(&start_url);
     }
 
-    window.show_all();
+    let show_now = params.show_on_initialize != 0;
 
-    if params.full_screen != 0 {
-        window.fullscreen();
-    }
+    if show_now {
+        window.show_all();
 
-    if params.maximized != 0 {
-        window.maximize();
-    }
+        if params.full_screen != 0 {
+            window.fullscreen();
+        }
 
-    if params.minimized != 0 {
-        window.iconify();
+        if params.maximized != 0 {
+            window.maximize();
+        }
+
+        if params.minimized != 0 {
+            window.iconify();
+        }
     }
 
     WINDOWS.with(|slot| {
@@ -344,6 +461,18 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 grant_permissions,
                 owns_loop: false,
                 context_key,
+                shown: show_now,
+                initial_loaded: false,
+                sized: false,
+                reported_state: if params.full_screen != 0 {
+                    STATE_FULL_SCREEN
+                } else if params.maximized != 0 {
+                    STATE_MAXIMIZED
+                } else if params.minimized != 0 {
+                    STATE_MINIMIZED
+                } else {
+                    STATE_NORMAL
+                },
             },
         );
     });
@@ -376,7 +505,7 @@ pub fn destroy() {
     }
 }
 
-pub fn run() {
+pub fn claim_loop() {
     // The window that pumps the main loop owns it: the process ends when that window is closed,
     // and closing any other window only closes that window.
     if let Some(id) = active() {
@@ -386,10 +515,31 @@ pub fn run() {
             }
         });
     }
+}
 
+/// Runs the GTK main loop and returns the exit code it was asked to quit with.
+pub fn run_loop() -> c_int {
     gtk::main();
+    QUIT_CODE.load(Ordering::Acquire)
+}
+
+pub fn run() {
+    claim_loop();
+    let _ = run_loop();
+}
+
+/// Ends the main loop with `code`, from the loop thread or from a worker.
+pub fn quit_loop(code: c_int) {
+    QUIT_CODE.store(code, Ordering::Release);
+
+    if on_ui_thread() {
+        gtk::main_quit();
+        return;
+    }
+
+    glib::MainContext::default().invoke(gtk::main_quit);
 }
 
 pub fn quit() {
-    gtk::main_quit();
+    quit_loop(0);
 }

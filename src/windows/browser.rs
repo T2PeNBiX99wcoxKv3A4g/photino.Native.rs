@@ -8,11 +8,13 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller2, ICoreWebView2Controller3,
     ICoreWebView2CustomSchemeRegistration, ICoreWebView2Environment,
     ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs,
-    ICoreWebView2Settings3, COREWEBVIEW2_COLOR, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings8, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    ContentLoadingEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
 };
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -49,10 +51,15 @@ pub(crate) struct WebViewConfig {
     start_url: Option<String>,
     start_string: Option<String>,
     zoom: c_int,
+    zoom_enabled: bool,
     dev_tools: bool,
     context_menu: bool,
     browser_accelerator_keys: bool,
     transparent: bool,
+    status_bar: bool,
+    general_autofill: bool,
+    password_autosave: bool,
+    reputation_checking: bool,
 }
 
 /// What decides whether an existing environment can serve a window: the profile folder, the
@@ -316,10 +323,15 @@ fn create_controller(
         start_url,
         start_string,
         zoom,
+        zoom_enabled,
         dev_tools,
         context_menu,
         browser_accelerator_keys,
         transparent,
+        status_bar,
+        general_autofill,
+        password_autosave,
+        reputation_checking,
     } = config;
 
     let environment = environment.clone();
@@ -360,10 +372,21 @@ fn create_controller(
                     let _ = settings.SetIsScriptEnabled(true);
                     let _ = settings.SetIsWebMessageEnabled(true);
                     let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
+                    let _ = settings.SetIsStatusBarEnabled(status_bar);
+                    let _ = settings.SetIsZoomControlEnabled(zoom_enabled);
 
                     if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
                         let _ =
                             settings3.SetAreBrowserAcceleratorKeysEnabled(browser_accelerator_keys);
+                    }
+
+                    if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                        let _ = settings4.SetIsGeneralAutofillEnabled(general_autofill);
+                        let _ = settings4.SetIsPasswordAutosaveEnabled(password_autosave);
+                    }
+
+                    if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
+                        let _ = settings8.SetIsReputationCheckingRequired(reputation_checking);
                     }
                 }
 
@@ -449,6 +472,80 @@ fn create_controller(
                     }),
                 );
                 let _ = webview.add_PermissionRequested(&permission_handler, &mut permission_token);
+
+                // Top-level navigation: the managed side can refuse it, cancel it after the fact,
+                // and hear about the pages that come and go.
+                let mut navigation_token = Default::default();
+                let navigation_handler = NavigationStartingEventHandler::create(Box::new(
+                    move |_sender, args| {
+                        let _scope = id.map(scope_id);
+
+                        if let Some(args) = args {
+                            let mut raw = PWSTR::null();
+
+                            if args.Uri(&mut raw).is_ok() {
+                                let uri = take_string(raw);
+
+                                if report_navigation_starting(&uri) {
+                                    let _ = args.SetCancel(true);
+                                }
+                            }
+                        }
+
+                        Ok(())
+                    },
+                ));
+                let _ = webview.add_NavigationStarting(&navigation_handler, &mut navigation_token);
+
+                // `target="_blank"` and `window.open`: the application decides what happens.
+                let mut new_window_token = Default::default();
+                let new_window_handler = NewWindowRequestedEventHandler::create(Box::new(
+                    move |_sender, args| {
+                        let _scope = id.map(scope_id);
+
+                        if let Some(args) = args {
+                            let mut raw = PWSTR::null();
+
+                            if args.Uri(&mut raw).is_ok() {
+                                let uri = take_string(raw);
+
+                                if report_new_window_requested(&uri) {
+                                    let _ = args.SetHandled(true);
+                                }
+                            }
+                        }
+
+                        Ok(())
+                    },
+                ));
+                let _ = webview.add_NewWindowRequested(&new_window_handler, &mut new_window_token);
+
+                let mut loading_token = Default::default();
+                let loading_handler =
+                    ContentLoadingEventHandler::create(Box::new(move |sender, _args| {
+                        let _scope = id.map(scope_id);
+
+                        if let Some(webview) = sender {
+                            report_content_loading(&source_of(&webview));
+                        }
+
+                        Ok(())
+                    }));
+                let _ = webview.add_ContentLoading(&loading_handler, &mut loading_token);
+
+                let mut completed_token = Default::default();
+                let completed_handler =
+                    NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
+                        let _scope = id.map(scope_id);
+
+                        if let Some(webview) = sender {
+                            report_content_loaded(&source_of(&webview));
+                        }
+
+                        Ok(())
+                    }));
+                let _ =
+                    webview.add_NavigationCompleted(&completed_handler, &mut completed_token);
 
                 if let Some(url) = start_url.as_deref() {
                     let navigated = webview.Navigate(&HSTRING::from(url));
@@ -616,6 +713,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             guard.get_or_insert_with(HashMap::new).insert(
                 id,
                 Callbacks {
+                    state: params.state as usize,
                     closing: params.closing_handler,
                     focus_in: params.focus_in_handler,
                     focus_out: params.focus_out_handler,
@@ -624,7 +722,15 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     maximized: params.maximized_handler,
                     restored: params.restored_handler,
                     minimized: params.minimized_handler,
+                    closed: params.closed_handler,
+                    state_changed: params.state_changed_handler,
+                    full_screen_changed: params.full_screen_changed_handler,
                     web_message: params.web_message_received_handler,
+                    navigation_starting: params.navigation_starting_handler,
+                    new_window_requested: params.new_window_requested_handler,
+                    content_loading: params.content_loading_handler,
+                    content_loaded: params.content_loaded_handler,
+                    initial_content_loaded: params.initial_content_loaded_handler,
                 },
             );
         }
@@ -688,10 +794,15 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             start_url: text(params.start_url),
             start_string: text(params.start_string),
             zoom: params.zoom,
+            zoom_enabled: params.zoom_enabled != 0,
             dev_tools: params.dev_tools_enabled != 0,
             context_menu: params.context_menu_enabled != 0,
             browser_accelerator_keys: params.browser_accelerator_keys_enabled != 0,
             transparent: params.transparent != 0,
+            status_bar: params.status_bar_enabled != 0,
+            general_autofill: params.general_autofill_enabled != 0,
+            password_autosave: params.password_autosave_enabled != 0,
+            reputation_checking: params.reputation_checking_required != 0,
         };
         let width = if params.use_os_default_size != 0 {
             800
@@ -771,8 +882,17 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                         right: params.left + width,
                         bottom: params.top + height,
                     },
-                    maximized_seen: params.maximized != 0,
-                    minimized_seen: params.minimized != 0,
+                    state: if fullscreen {
+                        STATE_FULL_SCREEN
+                    } else if params.maximized != 0 {
+                        STATE_MAXIMIZED
+                    } else if params.minimized != 0 {
+                        STATE_MINIMIZED
+                    } else {
+                        STATE_NORMAL
+                    },
+                    shown: false,
+                    initial_loaded: false,
                     owns_loop: false,
                     attached: true,
                     config: config.clone(),
@@ -794,16 +914,14 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         attach_webview(key, config, hwnd);
         mark("create: attached");
 
-        if params.maximized != 0 {
-            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        if params.show_on_initialize != 0 {
+            // Showing applies the startup state once, and the callbacks it causes are the ones a
+            // user-visible transition would report.
+            window::show();
+            mark("create: shown");
+        } else {
+            mark("create: initialized without showing");
         }
-
-        if params.minimized != 0 {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        }
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        mark("create: shown");
     }
 
     // A tray icon or a hot key asked for while the app was starting can be set up now.
@@ -822,9 +940,8 @@ pub fn destroy() {
     }
 }
 
-pub fn run() {
-    // The window that pumps the loop owns it: the process ends when that window is destroyed, and
-    // closing any other window only closes that window.
+/// Marks the active window as the one that pumps the loop: the process ends when it is destroyed.
+pub fn claim_loop() {
     if let Some(id) = active() {
         if let Ok(mut slot) = WINDOWS.lock() {
             if let Some(window) = slot.as_mut().and_then(|map| map.get_mut(&id)) {
@@ -832,17 +949,141 @@ pub fn run() {
             }
         }
     }
+}
+
+/// Runs the message loop and returns the exit code it ended with.
+pub fn run_loop() -> c_int {
+    set_ui_thread();
+    let _ = ensure_dispatch_window();
 
     // SAFETY: the standard message loop for the windows created above.
     unsafe {
         let mut message = MSG::default();
 
         trace("run: loop");
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+
+        loop {
+            let result = GetMessageW(&mut message, None, 0, 0);
+
+            if result.0 == -1 {
+                trace("run: GetMessageW failed");
+                return -1;
+            }
+
+            if result.0 == 0 {
+                // WM_QUIT carries the exit code.
+                trace("run: loop ended");
+                return message.wParam.0 as c_int;
+            }
+
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-
-        trace("run: loop ended");
     }
+}
+
+pub fn run() {
+    claim_loop();
+    let _ = run_loop();
+}
+
+/// Ends the message loop with `code`, from the loop thread or from a worker.
+pub fn quit_loop(code: c_int) {
+    if on_ui_thread() {
+        // SAFETY: posting the quit to this thread's own queue.
+        unsafe { PostQuitMessage(code) };
+        return;
+    }
+
+    let owner = UI_THREAD.load(Ordering::Acquire);
+
+    if owner != 0 {
+        // SAFETY: posting to the thread that owns the loop.
+        unsafe {
+            let _ = PostThreadMessageW(owner, WM_QUIT, WPARAM(code as usize), LPARAM(0));
+        }
+    }
+}
+
+/// The WebView2 runtime version, or an empty string when no runtime is installed.
+pub fn webview2_version() -> String {
+    use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+
+    let folder = RUNTIME_PATH
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .map(|path| HSTRING::from(path.as_str()));
+
+    let folder = folder
+        .as_ref()
+        .map(|value| PCWSTR(value.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    let mut version = PWSTR::null();
+
+    // SAFETY: the loader fills the version string, which is freed right after it is read.
+    unsafe {
+        if GetAvailableCoreWebView2BrowserVersionString(folder, &mut version).is_err() {
+            return String::new();
+        }
+
+        take_string(version)
+    }
+}
+
+/// Whether the WebView2 runtime this window would use is installed.
+pub fn webview2_available() -> bool {
+    !webview2_version().is_empty()
+}
+
+static RUNTIME_INSTALL_ALLOWED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Allows (or stops allowing) the runtime to be installed when it is missing.
+pub fn set_webview2_runtime_install_allowed(allowed: bool) {
+    RUNTIME_INSTALL_ALLOWED.store(allowed, Ordering::Release);
+}
+
+/// Makes sure a runtime is available, installing it from the bootstrapper shipped beside the
+/// application when the managed side allowed that. Returns whether a runtime is available after.
+pub fn ensure_webview2_runtime() -> bool {
+    if webview2_available() {
+        return true;
+    }
+
+    if !RUNTIME_INSTALL_ALLOWED.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+
+    let Some(folder) = executable.parent() else {
+        return false;
+    };
+
+    for name in ["MicrosoftEdgeWebView2Setup.exe", "WebView2Setup.exe"] {
+        let bootstrapper = folder.join(name);
+
+        if !bootstrapper.exists() {
+            continue;
+        }
+
+        trace(&format!("webview2: installing from {}", bootstrapper.display()));
+
+        let installed = std::process::Command::new(&bootstrapper)
+            .args(["/silent", "/install"])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+
+        if installed && webview2_available() {
+            return true;
+        }
+    }
+
+    trace("webview2: no runtime and no bootstrapper beside the application");
+    false
 }

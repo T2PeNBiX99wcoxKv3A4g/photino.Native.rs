@@ -288,6 +288,7 @@ fn to_c_array(values: Vec<String>, result_count: *mut c_int) -> *mut *mut c_char
 
 // The entry points keep their `#[no_mangle]` names, so the cdylib exports them straight out of
 // these modules; nothing in the crate calls them by name.
+pub mod app;
 pub mod dialogs;
 pub mod plugins;
 pub mod settings;

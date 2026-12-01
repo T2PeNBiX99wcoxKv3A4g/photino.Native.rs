@@ -348,3 +348,71 @@ pub fn monitors(callback: MonitorsCallback) {
         }
     });
 }
+
+/// Shows a window that was created without being shown, applying the state it was asked for.
+pub fn show() {
+    let Some((window, state, shown)) = with(|window| {
+        (
+            window.window.clone(),
+            super::current_state(window),
+            window.shown,
+        )
+    }) else {
+        return;
+    };
+
+    with_mut(|window| window.shown = true);
+
+    window.show_all();
+
+    if !shown {
+        match state {
+            STATE_MAXIMIZED => window.maximize(),
+            STATE_MINIMIZED => window.iconify(),
+            STATE_FULL_SCREEN => window.fullscreen(),
+            _ => {}
+        }
+    }
+
+    window.present();
+
+    super::report_state();
+}
+
+pub fn hide() {
+    if let Some(window) = with(|window| window.window.clone()) {
+        window.hide();
+    }
+}
+
+pub fn get_visible() -> bool {
+    with(|window| window.window.is_visible()).unwrap_or(false)
+}
+
+pub fn activate() {
+    if let Some(window) = with(|window| window.window.clone()) {
+        window.present();
+    }
+}
+
+pub fn get_window_state() -> u8 {
+    with(super::current_state).unwrap_or(STATE_NORMAL)
+}
+
+pub fn set_window_state(state: u8) {
+    match state {
+        STATE_MAXIMIZED => set_maximized(true),
+        STATE_MINIMIZED => set_minimized(true),
+        STATE_FULL_SCREEN => set_full_screen(true),
+        STATE_NORMAL => restore(),
+        _ => {}
+    }
+}
+
+pub fn maximize() {
+    set_maximized(true);
+}
+
+pub fn minimize() {
+    set_minimized(true);
+}

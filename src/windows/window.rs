@@ -5,6 +5,7 @@ use super::*;
 
 use windows::core::BOOL;
 use windows::Win32::Graphics::Gdi::{
+    UpdateWindow,
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
@@ -26,11 +27,40 @@ pub fn get_title() -> String {
     with(|window| window.title.clone()).unwrap_or_default()
 }
 
+/// The DPI of the monitor this window is on, with the default for a window that is not there yet.
+fn dpi() -> u32 {
+    // SAFETY: reading the DPI of this window.
+    hwnd()
+        .map(|hwnd| unsafe { GetDpiForWindow(hwnd) })
+        .filter(|dpi| *dpi != 0)
+        .unwrap_or(96)
+}
+
+/// A size in 96-DPI logical units turned into the pixels the window API works in.
+fn to_physical(value: c_int, dpi: u32) -> c_int {
+    ((value as i64 * dpi as i64 + 48) / 96) as c_int
+}
+
+/// A pixel size turned back into the 96-DPI logical units the managed side sees.
+fn to_logical(value: c_int, dpi: u32) -> c_int {
+    ((value as i64 * 96 + dpi as i64 / 2) / dpi as i64) as c_int
+}
+
 pub fn set_size(width: c_int, height: c_int) {
     if let Some(hwnd) = hwnd() {
+        let dpi = dpi();
+
         // SAFETY: resizing this window.
         unsafe {
-            let _ = SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                to_physical(width, dpi),
+                to_physical(height, dpi),
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
         }
     }
 }
@@ -40,6 +70,8 @@ pub fn set_min_size(width: c_int, height: c_int) {
 
     // The new limit only takes effect on the next resize, so the window is asked to reconsider.
     if let Some(hwnd) = hwnd() {
+        let dpi = dpi();
+
         // SAFETY: reading and resizing this window.
         unsafe {
             let mut rect = RECT::default();
@@ -49,8 +81,8 @@ pub fn set_min_size(width: c_int, height: c_int) {
                 None,
                 0,
                 0,
-                (rect.right - rect.left).max(width),
-                (rect.bottom - rect.top).max(height),
+                (rect.right - rect.left).max(to_physical(width, dpi)),
+                (rect.bottom - rect.top).max(to_physical(height, dpi)),
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
@@ -93,7 +125,12 @@ pub fn get_size() -> (c_int, c_int) {
         Some(hwnd) => unsafe {
             let mut rect = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rect);
-            (rect.right - rect.left, rect.bottom - rect.top)
+            let dpi = dpi();
+
+            (
+                to_logical(rect.right - rect.left, dpi),
+                to_logical(rect.bottom - rect.top, dpi),
+            )
         },
         None => (0, 0),
     }
@@ -267,6 +304,93 @@ pub fn set_full_screen(full: bool) {
 
 pub fn get_full_screen() -> bool {
     with(|window| window.fullscreen).unwrap_or(false)
+}
+
+/// Shows a window that was created without being shown, applying the state it was asked for.
+pub fn show() {
+    let Some(hwnd) = hwnd() else {
+        return;
+    };
+
+    let (state, shown) = with(|window| (window.state, window.shown)).unwrap_or((STATE_NORMAL, false));
+
+    with_mut(|window| window.shown = true);
+
+    // SAFETY: showing or reactivating this window.
+    unsafe {
+        if shown {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            return;
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+
+        match state {
+            STATE_MAXIMIZED => {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            STATE_MINIMIZED => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            STATE_FULL_SCREEN => set_full_screen(true),
+            _ => {}
+        }
+    }
+
+    super::report_state();
+}
+
+pub fn hide() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: hiding this window; it keeps its browser and can be shown again.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn get_visible() -> bool {
+    match hwnd() {
+        // SAFETY: reading this window's visibility.
+        Some(hwnd) => unsafe { IsWindowVisible(hwnd).as_bool() },
+        None => false,
+    }
+}
+
+pub fn activate() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: bringing this window to the front.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        }
+    }
+}
+
+/// The state the window is in, as one of the `STATE_*` values.
+pub fn get_window_state() -> u8 {
+    with(super::current_state).unwrap_or(STATE_NORMAL)
+}
+
+pub fn set_window_state(state: u8) {
+    match state {
+        STATE_MAXIMIZED => set_maximized(true),
+        STATE_MINIMIZED => set_minimized(true),
+        STATE_FULL_SCREEN => set_full_screen(true),
+        STATE_NORMAL => restore(),
+        _ => {}
+    }
+}
+
+pub fn maximize() {
+    set_maximized(true);
+}
+
+pub fn minimize() {
+    set_minimized(true);
 }
 
 /// Stretches the window over the monitor it is on, keeping the frame out of the way.

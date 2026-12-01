@@ -53,6 +53,19 @@ define_class!(
             completion_handler: &DynBlock<dyn Fn()>,
         ) {
             let identifier = response.notification().request().identifier().to_string();
+
+            // Application notifications carry their id in the identifier; the older per-notification
+            // callback keeps an entry in the map and is answered from it.
+            if let Some(id) = identifier
+                .strip_prefix("photino-notification-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|id| id.parse::<i32>().ok())
+            {
+                crate::dispatch::notification_activated(id);
+                completion_handler.call(());
+                return;
+            }
+
             let entry = NOTIFICATION_CALLBACKS
                 .lock()
                 .ok()
@@ -189,3 +202,71 @@ fn show_notification_via_osascript(title: &str, body: &str) -> bool {
         .spawn()
         .is_ok()
 }
+
+/// Shows a notification the application owns, reporting its events through the dispatcher.
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32> {
+    let _ = icon;
+
+    if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {
+        return Err(0);
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Err(-2);
+    };
+
+    // An unbundled binary cannot use UserNotifications; the fallback cannot report a click.
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return if show_notification_via_osascript(title, body) {
+            Ok(())
+        } else {
+            Err(-3)
+        };
+    }
+
+    let center = user_notification_center(mtm);
+
+    if !NOTIFICATION_AUTHORIZED.with(|slot| slot.replace(true)) {
+        let handler = RcBlock::new(|_granted: Bool, _error: *mut objc2_foundation::NSError| {});
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &handler,
+        );
+    }
+
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+
+    let identifier = format!(
+        "photino-notification-{id}-{}",
+        NOTIFICATION_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&identifier),
+        &content,
+        None,
+    );
+
+    if let Ok(mut map) = NOTIFICATION_CALLBACKS.lock() {
+        if let Ok(mut order) = NOTIFICATION_ORDER.lock() {
+            order.push_back(identifier.clone());
+            map.insert(identifier, (String::new(), no_report));
+
+            while order.len() > 64 {
+                if let Some(oldest) = order.pop_front() {
+                    map.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    center.addNotificationRequest_withCompletionHandler(&request, None);
+
+    Ok(())
+}
+
+/// The map entry for an application notification: the click is reported by the delegate, which
+/// reads the identifier, so there is nothing for this placeholder to do.
+extern "C" fn no_report(_action: *const std::ffi::c_char) {}

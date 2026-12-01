@@ -16,6 +16,9 @@ use webkit2gtk::{SettingsExt, WebContextExt};
 /// never 0.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The code the main loop was asked to quit with.
+static QUIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 pub struct Window {
     pub window: gtk::Window,
     pub view: webkit2gtk::WebView,
@@ -45,6 +48,79 @@ pub struct Window {
     pub owns_loop: bool,
     /// The browser profile this window uses, which is also its `WebContext`.
     pub context_key: String,
+    /// Whether the window was created but never shown.
+    pub shown: bool,
+    /// Whether the initial page load already reported `initial_content_loaded`.
+    pub initial_loaded: bool,
+    /// The state the last transition reported, so it is only announced once.
+    pub reported_state: u8,
+    /// Whether the window manager has reported a size yet, so startup does not fire a move.
+    pub sized: bool,
+}
+
+/// The state a window is really in, read from what the window manager reported.
+pub(crate) fn current_state(window: &Window) -> u8 {
+    if window.fullscreen {
+        STATE_FULL_SCREEN
+    } else if window.state.1 {
+        STATE_MINIMIZED
+    } else if window.state.0 {
+        STATE_MAXIMIZED
+    } else {
+        STATE_NORMAL
+    }
+}
+
+/// Announces a real state transition once, and the older callbacks derived from it.
+pub(crate) fn report_state() {
+    let previous = with_mut(|window| {
+        let previous = window.reported_state;
+        window.reported_state = current_state(window);
+        (previous, window.reported_state)
+    });
+
+    let Some((previous, current)) = previous else {
+        return;
+    };
+
+    if previous == current {
+        return;
+    }
+
+    let stored = callbacks();
+    let state = stored.state as *mut c_void;
+
+    if let Some(callback) = stored.state_changed {
+        callback(previous, current, state);
+    }
+
+    let was_full_screen = previous == STATE_FULL_SCREEN;
+    let is_full_screen = current == STATE_FULL_SCREEN;
+
+    if was_full_screen != is_full_screen {
+        if let Some(callback) = stored.full_screen_changed {
+            callback(u8::from(is_full_screen), state);
+        }
+    }
+
+    match current {
+        STATE_MAXIMIZED => {
+            if let Some(callback) = stored.maximized {
+                callback(state);
+            }
+        }
+        STATE_MINIMIZED => {
+            if let Some(callback) = stored.minimized {
+                callback(state);
+            }
+        }
+        STATE_NORMAL => {
+            if let Some(callback) = stored.restored {
+                callback(state);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// One browser profile: a WebKit context, the data manager behind it and the schemes already
@@ -92,17 +168,25 @@ fn context_for(key: &str) -> webkit2gtk::WebContext {
 /// The callbacks the managed side hands over. They are copied out before each call, so a handler
 /// that replaces one cannot panic on a borrow that is still alive.
 #[derive(Clone, Copy, Default)]
-
 struct Callbacks {
+    state: usize,
     closing: Option<ClosingCallback>,
-    focus_in: Option<VoidCallback>,
-    focus_out: Option<VoidCallback>,
-    resized: Option<SizeCallback>,
-    moved: Option<SizeCallback>,
-    maximized: Option<VoidCallback>,
-    restored: Option<VoidCallback>,
-    minimized: Option<VoidCallback>,
-    web_message: Option<MessageCallback>,
+    focus_in: Option<StateCallback>,
+    focus_out: Option<StateCallback>,
+    resized: Option<SizeCallbackState>,
+    moved: Option<SizeCallbackState>,
+    maximized: Option<StateCallback>,
+    restored: Option<StateCallback>,
+    minimized: Option<StateCallback>,
+    closed: Option<StateCallback>,
+    state_changed: Option<StateChangedCallback>,
+    full_screen_changed: Option<FlagsCallback>,
+    web_message: Option<MessageCallbackState>,
+    navigation_starting: Option<TextDecisionCallback>,
+    new_window_requested: Option<TextDecisionCallback>,
+    content_loading: Option<TextCallbackState>,
+    content_loaded: Option<TextCallbackState>,
+    initial_content_loaded: Option<TextCallbackState>,
 }
 
 thread_local! {
@@ -314,36 +398,73 @@ pub fn set_closing_callback(callback: Option<ClosingCallback>) {
     update(|callbacks| callbacks.closing = callback);
 }
 
-pub fn set_focus_in_callback(callback: Option<VoidCallback>) {
+pub fn set_focus_in_callback(callback: Option<StateCallback>) {
     update(|callbacks| callbacks.focus_in = callback);
 }
 
-pub fn set_focus_out_callback(callback: Option<VoidCallback>) {
+pub fn set_focus_out_callback(callback: Option<StateCallback>) {
     update(|callbacks| callbacks.focus_out = callback);
 }
 
-pub fn set_moved_callback(callback: Option<SizeCallback>) {
+pub fn set_moved_callback(callback: Option<SizeCallbackState>) {
     update(|callbacks| callbacks.moved = callback);
 }
 
-pub fn set_resized_callback(callback: Option<SizeCallback>) {
+pub fn set_resized_callback(callback: Option<SizeCallbackState>) {
     update(|callbacks| callbacks.resized = callback);
 }
 
-pub fn set_maximized_callback(callback: Option<VoidCallback>) {
+pub fn set_maximized_callback(callback: Option<StateCallback>) {
     update(|callbacks| callbacks.maximized = callback);
 }
 
-pub fn set_restored_callback(callback: Option<VoidCallback>) {
+pub fn set_restored_callback(callback: Option<StateCallback>) {
     update(|callbacks| callbacks.restored = callback);
 }
 
-pub fn set_minimized_callback(callback: Option<VoidCallback>) {
+pub fn set_minimized_callback(callback: Option<StateCallback>) {
     update(|callbacks| callbacks.minimized = callback);
 }
 
-pub fn set_web_message_callback(callback: Option<MessageCallback>) {
+pub fn set_closed_callback(callback: Option<StateCallback>) {
+    update(|callbacks| callbacks.closed = callback);
+}
+
+pub fn set_state_changed_callback(callback: Option<StateChangedCallback>) {
+    update(|callbacks| callbacks.state_changed = callback);
+}
+
+pub fn set_full_screen_changed_callback(callback: Option<FlagsCallback>) {
+    update(|callbacks| callbacks.full_screen_changed = callback);
+}
+
+pub fn set_web_message_callback(callback: Option<MessageCallbackState>) {
     update(|callbacks| callbacks.web_message = callback);
+}
+
+pub fn set_navigation_starting_callback(callback: Option<TextDecisionCallback>) {
+    update(|callbacks| callbacks.navigation_starting = callback);
+}
+
+pub fn set_new_window_requested_callback(callback: Option<TextDecisionCallback>) {
+    update(|callbacks| callbacks.new_window_requested = callback);
+}
+
+pub fn set_content_loading_callback(callback: Option<TextCallbackState>) {
+    update(|callbacks| callbacks.content_loading = callback);
+}
+
+pub fn set_content_loaded_callback(callback: Option<TextCallbackState>) {
+    update(|callbacks| callbacks.content_loaded = callback);
+}
+
+pub fn set_initial_content_loaded_callback(callback: Option<TextCallbackState>) {
+    update(|callbacks| callbacks.initial_content_loaded = callback);
+}
+
+/// Remembers the handler state the constructor was given, once the callbacks are stored.
+pub fn store_handler_state(state: *mut c_void) {
+    update(|callbacks| callbacks.state = state as usize);
 }
 
 // The rest of the backend, one concern per file. Everything they expose is re-exported here, so the
@@ -358,7 +479,7 @@ mod tray;
 mod webview;
 mod window;
 
-pub use create::{create, destroy, quit, run};
+pub use create::{claim_loop, create, destroy, quit, quit_loop, run, run_loop};
 
 /// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WebKitGTK
 /// keeps one web process per context, so there is nothing to tear down here yet.
@@ -380,9 +501,117 @@ pub use webview::{
     set_grant_browser_permissions, set_page_suspended,
 };
 pub use window::{
-    center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,
-    get_resizable, get_size, get_title, get_topmost, get_zoom, handle, monitors, restore,
-    screen_dpi, set_full_screen, set_icon_file, set_max_size, set_maximized, set_min_size,
-    set_minimized, set_position, set_resizable, set_size, set_title, set_topmost, set_transparent,
-    set_zoom, start_dragging, start_resizing,
+    activate, center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,
+    get_resizable, get_size, get_title, get_topmost, get_visible, get_window_state, get_zoom,
+    handle, hide, maximize, minimize, monitors, restore, screen_dpi, set_full_screen,
+    set_icon_file, set_max_size, set_maximized, set_min_size, set_minimized, set_position,
+    set_resizable, set_size, set_title, set_topmost, set_window_state, set_transparent, set_zoom,
+    show, start_dragging, start_resizing,
 };
+
+/// A pointer moved to the loop thread: the value is only dereferenced by the callback that owns it.
+struct SendPtr(usize);
+
+// SAFETY: the pointer is an opaque value the managed side owns; the closure that carries it only
+// hands it back to the callback it was queued with.
+unsafe impl Send for SendPtr {}
+
+/// GTK already knows which thread owns the loop.
+pub fn on_ui_thread() -> bool {
+    glib::MainContext::default().is_owner()
+}
+
+/// Nothing to record: `on_ui_thread` asks the main context.
+pub fn set_ui_thread() {}
+
+/// Queues the dispatcher's drain on the GTK loop.
+pub fn post_wakeup() {
+    glib::MainContext::default().invoke(|| crate::dispatch::drain());
+}
+
+/// Runs work on the loop thread and waits for it.
+pub fn invoke_state(callback: StateCallback, state: *mut c_void) {
+    if on_ui_thread() {
+        callback(state);
+        return;
+    }
+
+    let pointer = SendPtr(state as usize);
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    glib::MainContext::default().invoke(move || {
+        callback(pointer.0 as *mut c_void);
+        let _ = sender.send(());
+    });
+
+    let _ = receiver.recv();
+}
+
+pub fn set_zoom_enabled(_enabled: bool) {}
+
+pub fn set_status_bar(_enabled: bool) {}
+
+pub fn set_general_autofill(_enabled: bool) {}
+
+pub fn set_password_autosave(_enabled: bool) {}
+
+pub fn set_reputation_checking(_required: bool) {}
+
+/// WebView2 is a Windows runtime; there is nothing to check here.
+pub fn webview2_available() -> bool {
+    false
+}
+
+pub fn ensure_webview2_runtime() -> bool {
+    true
+}
+
+pub fn set_webview2_runtime_install_allowed(_allowed: bool) {}
+
+pub fn set_webview2_runtime_path(_path: &str) {}
+
+/// What this build and the runtime under it are, for the diagnostics record.
+pub fn runtime_details() -> RuntimeDetails {
+    let os_version = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|contents| {
+            contents
+                .lines()
+                .find(|line| line.starts_with("PRETTY_NAME="))
+                .map(|line| line["PRETTY_NAME=".len()..].trim_matches('"').to_string())
+        })
+        .unwrap_or_default();
+
+    // SAFETY: the version accessors only read constants compiled into the library.
+    let webkit = unsafe {
+        format!(
+            "{}.{}.{}",
+            webkit2gtk::ffi::webkit_get_major_version(),
+            webkit2gtk::ffi::webkit_get_minor_version(),
+            webkit2gtk::ffi::webkit_get_micro_version()
+        )
+    };
+
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+
+    RuntimeDetails {
+        platform: PLATFORM_LINUX,
+        os_name: "Linux".to_string(),
+        os_version,
+        os_arch: std::env::consts::ARCH.to_string(),
+        webview_engine: "WebKitGTK".to_string(),
+        webview_version: webkit,
+        detail: format!("session_type={session}\ndesktop={desktop}\n"),
+    }
+}
+
+/// Shows a notification the application owns, reporting its events through the dispatcher.
+pub fn show_app_notification(
+    id: c_int,
+    title: &str,
+    body: &str,
+    icon: &str,
+) -> Result<(), c_int> {
+    notifications::show_app(id, title, body, icon)
+}

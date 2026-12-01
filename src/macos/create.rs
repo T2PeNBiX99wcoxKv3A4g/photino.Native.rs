@@ -40,8 +40,14 @@ define_class!(
 
             let size = window.contentRectForFrameRect(window.frame()).size;
 
-            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.resized) {
-                callback(size.width as c_int, size.height as c_int);
+            if let Some(callbacks) = callbacks() {
+                if let Some(callback) = callbacks.resized {
+                    callback(
+                        size.width as c_int,
+                        size.height as c_int,
+                        callbacks.state as *mut c_void,
+                    );
+                }
             }
 
             // AppKit has no "maximize", only zoom, so a change in that state is what the maximized
@@ -51,14 +57,16 @@ define_class!(
                 with_mut(|window| std::mem::replace(&mut window.zoomed, zoomed)).unwrap_or(zoomed);
 
             if was_zoomed != zoomed {
-                let name: fn(&Callbacks) -> Option<VoidCallback> = if zoomed {
-                    |callbacks| callbacks.maximized
-                } else {
-                    |callbacks| callbacks.restored
-                };
+                if let Some(callbacks) = callbacks() {
+                    let callback = if zoomed {
+                        callbacks.maximized
+                    } else {
+                        callbacks.restored
+                    };
 
-                if let Some(callback) = callbacks().and_then(|callbacks| name(&callbacks)) {
-                    callback();
+                    if let Some(callback) = callback {
+                        callback(callbacks.state as *mut c_void);
+                    }
                 }
             }
         }
@@ -74,8 +82,10 @@ define_class!(
 
             let _scope = id_of_window(&window).map(scope_id);
 
-            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.minimized) {
-                callback();
+            if let Some(callbacks) = callbacks() {
+                if let Some(callback) = callbacks.minimized {
+                    callback(callbacks.state as *mut c_void);
+                }
             }
         }
 
@@ -90,8 +100,10 @@ define_class!(
 
             let _scope = id_of_window(&window).map(scope_id);
 
-            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.restored) {
-                callback();
+            if let Some(callbacks) = callbacks() {
+                if let Some(callback) = callbacks.restored {
+                    callback(callbacks.state as *mut c_void);
+                }
             }
         }
 
@@ -108,8 +120,10 @@ define_class!(
 
             let (x, y) = window_position(&window);
 
-            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.moved) {
-                callback(x, y);
+            if let Some(callbacks) = callbacks() {
+                if let Some(callback) = callbacks.moved {
+                    callback(x, y, callbacks.state as *mut c_void);
+                }
             }
         }
 
@@ -124,8 +138,10 @@ define_class!(
 
             let _scope = id_of_window(&window).map(scope_id);
 
-            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.focus_in) {
-                callback();
+            if let Some(callbacks) = callbacks() {
+                if let Some(callback) = callbacks.focus_in {
+                    callback(callbacks.state as *mut c_void);
+                }
             }
         }
 
@@ -140,8 +156,10 @@ define_class!(
 
             let _scope = id_of_window(&window).map(scope_id);
 
-            if let Some(callback) = callbacks().and_then(|callbacks| callbacks.focus_out) {
-                callback();
+            if let Some(callbacks) = callbacks() {
+                if let Some(callback) = callbacks.focus_out {
+                    callback(callbacks.state as *mut c_void);
+                }
             }
         }
 
@@ -235,6 +253,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             .insert(
                 id,
                 Callbacks {
+                    state: params.state as usize,
                     closing: params.closing_handler,
                     focus_in: params.focus_in_handler,
                     focus_out: params.focus_out_handler,
@@ -243,7 +262,15 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     maximized: params.maximized_handler,
                     restored: params.restored_handler,
                     minimized: params.minimized_handler,
+                    closed: params.closed_handler,
+                    state_changed: params.state_changed_handler,
+                    full_screen_changed: params.full_screen_changed_handler,
                     web_message: params.web_message_received_handler,
+                    navigation_starting: params.navigation_starting_handler,
+                    new_window_requested: params.new_window_requested_handler,
+                    content_loading: params.content_loading_handler,
+                    content_loaded: params.content_loaded_handler,
+                    initial_content_loaded: params.initial_content_loaded_handler,
                 },
             );
     }
@@ -455,6 +482,8 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             .push((Retained::as_ptr(&controller) as usize, id));
     });
 
+    let show_now = params.show_on_initialize != 0;
+
     WINDOWS.with(|slot| {
         slot.borrow_mut().insert(
             id,
@@ -471,6 +500,15 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 resource_handler: None,
                 legacy_handler: params.custom_scheme_handler,
                 owns_loop: false,
+                shown: show_now,
+                initial_loaded: false,
+                reported_state: if params.maximized != 0 {
+                    STATE_MAXIMIZED
+                } else if params.minimized != 0 {
+                    STATE_MINIMIZED
+                } else {
+                    STATE_NORMAL
+                },
             },
         );
     });
@@ -479,25 +517,29 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         window.center();
     }
 
-    if params.maximized != 0 {
-        window.zoom(None);
-    }
+    if show_now {
+        if params.maximized != 0 {
+            window.zoom(None);
+        }
 
-    if params.minimized != 0 {
-        window.miniaturize(None);
-    }
+        if params.minimized != 0 {
+            window.miniaturize(None);
+        }
 
-    if params.full_screen != 0 {
-        window.toggleFullScreen(None);
-    }
+        if params.full_screen != 0 {
+            window.toggleFullScreen(None);
+        }
 
-    window.makeKeyAndOrderFront(None);
+        window.makeKeyAndOrderFront(None);
+    }
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
+    if show_now {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
 
     id
 }
@@ -508,14 +550,41 @@ pub fn destroy() {
     }
 }
 
-pub fn run() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-
+pub fn claim_loop() {
     // The window that pumps the run loop owns it: the process ends when that window closes, and
     // closing any other window only closes that window.
     with_mut(|window| window.owns_loop = true);
+}
+
+/// Runs the application's run loop and returns the code it was asked to end with.
+pub fn run_loop() -> c_int {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return -1;
+    };
 
     NSApplication::sharedApplication(mtm).run();
+
+    QUIT_CODE.load(Ordering::Acquire)
+}
+
+pub fn run() {
+    claim_loop();
+    let _ = run_loop();
+}
+
+/// Ends the run loop with `code`, from the main thread or from a worker.
+pub fn quit_loop(code: c_int) {
+    QUIT_CODE.store(code, Ordering::Release);
+
+    let stop = move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).stop(None);
+        }
+    };
+
+    if crate::macos_backend::on_ui_thread() {
+        stop();
+    } else {
+        dispatch2::DispatchQueue::main().exec_async(stop);
+    }
 }

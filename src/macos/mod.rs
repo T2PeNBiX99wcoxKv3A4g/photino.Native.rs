@@ -125,15 +125,24 @@ pub use window::*;
 
 #[derive(Clone, Copy)]
 struct Callbacks {
+    state: usize,
     closing: Option<ClosingCallback>,
-    focus_in: Option<VoidCallback>,
-    focus_out: Option<VoidCallback>,
-    resized: Option<SizeCallback>,
-    moved: Option<SizeCallback>,
-    maximized: Option<VoidCallback>,
-    restored: Option<VoidCallback>,
-    minimized: Option<VoidCallback>,
-    web_message: Option<MessageCallback>,
+    focus_in: Option<StateCallback>,
+    focus_out: Option<StateCallback>,
+    resized: Option<SizeCallbackState>,
+    moved: Option<SizeCallbackState>,
+    maximized: Option<StateCallback>,
+    restored: Option<StateCallback>,
+    minimized: Option<StateCallback>,
+    closed: Option<StateCallback>,
+    state_changed: Option<StateChangedCallback>,
+    full_screen_changed: Option<FlagsCallback>,
+    web_message: Option<MessageCallbackState>,
+    navigation_starting: Option<TextDecisionCallback>,
+    new_window_requested: Option<TextDecisionCallback>,
+    content_loading: Option<TextCallbackState>,
+    content_loaded: Option<TextCallbackState>,
+    initial_content_loaded: Option<TextCallbackState>,
 }
 
 static CALLBACKS: Mutex<Option<std::collections::HashMap<u64, Callbacks>>> = Mutex::new(None);
@@ -159,6 +168,12 @@ pub struct Window {
     pub legacy_handler: Option<ResourceCallback>,
     /// Whether closing this window ends the process.
     pub owns_loop: bool,
+    /// Whether the window was created but never shown.
+    pub shown: bool,
+    /// Whether the initial page load already reported `initial_content_loaded`.
+    pub initial_loaded: bool,
+    /// The state the last transition reported.
+    pub reported_state: u8,
 }
 
 /// The id the next window gets. The managed side keeps it as its native instance, so it is never 0.
@@ -268,18 +283,96 @@ fn webview() -> Option<Retained<WKWebView>> {
 }
 
 fn closing_allowed() -> bool {
-    match callbacks().and_then(|callbacks| callbacks.closing) {
+    match callbacks() {
         // The managed side returns 1 to keep the window open and 0 to let it close.
-        Some(callback) => callback() == 0,
+        Some(callbacks) => match callbacks.closing {
+            Some(callback) => callback(callbacks.state as *mut c_void) == 0,
+            None => true,
+        },
         None => true,
     }
 }
 
 fn on_web_message(message: &str) {
-    if let Some(callback) = callbacks().and_then(|callbacks| callbacks.web_message) {
-        if let Ok(text) = std::ffi::CString::new(message) {
-            callback(text.as_ptr());
+    let Some(callbacks) = callbacks() else {
+        return;
+    };
+
+    let Some(callback) = callbacks.web_message else {
+        return;
+    };
+
+    let uri = with(|window| window.view.URL())
+        .and_then(|url| url.absoluteString())
+        .map(|uri| uri.to_string())
+        .unwrap_or_default();
+
+    if let (Ok(text), Ok(uri)) = (
+        std::ffi::CString::new(message),
+        std::ffi::CString::new(uri),
+    ) {
+        callback(
+            text.as_ptr(),
+            uri.as_ptr(),
+            callbacks.state as *mut c_void,
+        );
+    }
+}
+
+/// The state a window is really in, asked from AppKit.
+pub(crate) fn current_state(window: &Window) -> u8 {
+    if window.window.isZoomed() {
+        STATE_MAXIMIZED
+    } else if window.window.isMiniaturized() {
+        STATE_MINIMIZED
+    } else {
+        STATE_NORMAL
+    }
+}
+
+/// Announces a real state transition once, and the older callbacks derived from it.
+pub(crate) fn report_state() {
+    let previous = with_mut(|window| {
+        let previous = window.reported_state;
+        window.reported_state = current_state(window);
+        (previous, window.reported_state)
+    });
+
+    let Some((previous, current)) = previous else {
+        return;
+    };
+
+    if previous == current {
+        return;
+    }
+
+    let Some(callbacks) = callbacks() else {
+        return;
+    };
+
+    let state = callbacks.state as *mut c_void;
+
+    if let Some(callback) = callbacks.state_changed {
+        callback(previous, current, state);
+    }
+
+    match current {
+        STATE_MAXIMIZED => {
+            if let Some(callback) = callbacks.maximized {
+                callback(state);
+            }
         }
+        STATE_MINIMIZED => {
+            if let Some(callback) = callbacks.minimized {
+                callback(state);
+            }
+        }
+        STATE_NORMAL => {
+            if let Some(callback) = callbacks.restored {
+                callback(state);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -383,3 +476,101 @@ pub fn unregister_hotkey(id: c_int) {
 // Silence unused-import warnings for helpers only some platforms use.
 #[allow(dead_code)]
 fn unused(_: &NSView) {}
+
+/// The code the run loop was asked to end with.
+static QUIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// AppKit already knows which thread owns the run loop.
+pub fn on_ui_thread() -> bool {
+    on_main_thread()
+}
+
+pub fn set_ui_thread() {}
+
+/// A pointer moved to the main queue: the value is only dereferenced by the callback that owns it.
+struct SendPtr(usize);
+
+// SAFETY: the pointer is an opaque value the managed side owns; the closure that carries it only
+// hands it back to the callback it was queued with.
+unsafe impl Send for SendPtr {}
+
+/// Queues the dispatcher's drain on the main queue.
+pub fn post_wakeup() {
+    dispatch2::DispatchQueue::main().exec_async(|| crate::dispatch::drain());
+}
+
+/// Runs work on the main thread and waits for it.
+pub fn invoke_state(callback: StateCallback, state: *mut c_void) {
+    if on_ui_thread() {
+        callback(state);
+        return;
+    }
+
+    let pointer = SendPtr(state as usize);
+
+    dispatch2::DispatchQueue::main().exec_sync(move || {
+        callback(pointer.0 as *mut c_void);
+    });
+}
+
+pub fn set_zoom_enabled(_enabled: bool) {}
+
+pub fn set_status_bar(_enabled: bool) {}
+
+pub fn set_general_autofill(_enabled: bool) {}
+
+pub fn set_password_autosave(_enabled: bool) {}
+
+pub fn set_reputation_checking(_required: bool) {}
+
+/// WebView2 is a Windows runtime; there is nothing to check here.
+pub fn webview2_available() -> bool {
+    false
+}
+
+pub fn ensure_webview2_runtime() -> bool {
+    true
+}
+
+pub fn set_webview2_runtime_install_allowed(_allowed: bool) {}
+
+pub fn set_webview2_runtime_path(_path: &str) {}
+
+/// What this build and the runtime under it are, for the diagnostics record.
+pub fn runtime_details() -> RuntimeDetails {
+    let read = |flag: &str| {
+        std::process::Command::new("sw_vers")
+            .arg(flag)
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default()
+    };
+
+    let product = read("-productVersion");
+    let build = read("-buildVersion");
+
+    RuntimeDetails {
+        platform: PLATFORM_MACOS,
+        os_name: "macOS".to_string(),
+        os_version: if build.is_empty() {
+            product
+        } else {
+            format!("{product} (build {build})")
+        },
+        os_arch: std::env::consts::ARCH.to_string(),
+        webview_engine: "WKWebView".to_string(),
+        webview_version: String::new(),
+        detail: String::new(),
+    }
+}
+/// Shows a notification the application owns, reporting its events through the dispatcher.
+pub fn show_app_notification(
+    id: c_int,
+    title: &str,
+    body: &str,
+    icon: &str,
+) -> Result<(), c_int> {
+    notifications::show_app(id, title, body, icon)
+}

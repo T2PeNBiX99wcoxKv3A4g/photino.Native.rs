@@ -413,3 +413,62 @@ pub fn monitors(callback: MonitorsCallback) {
         }
     }
 }
+
+/// Shows a window that was created without being shown.
+pub fn show() {
+    if let Some(window) = window() {
+        window.makeKeyAndOrderFront(None);
+
+        // SAFETY: the application is on the main thread with us.
+        if let Some(mtm) = MainThreadMarker::new() {
+            #[allow(deprecated)]
+            NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        }
+
+        with_mut(|window| window.shown = true);
+        super::report_state();
+    }
+}
+
+pub fn hide() {
+    if let Some(window) = window() {
+        window.orderOut(None);
+    }
+}
+
+pub fn get_visible() -> bool {
+    window().map(|window| window.isVisible()).unwrap_or(false)
+}
+
+pub fn activate() {
+    if let Some(window) = window() {
+        window.makeKeyAndOrderFront(None);
+    }
+}
+
+pub fn get_window_state() -> u8 {
+    with(super::current_state).unwrap_or(STATE_NORMAL)
+}
+
+pub fn set_window_state(state: u8) {
+    match state {
+        STATE_MAXIMIZED => maximize(),
+        STATE_MINIMIZED => minimize(),
+        STATE_NORMAL => restore(),
+        _ => {}
+    }
+}
+
+pub fn maximize() {
+    if let Some(window) = window() {
+        if !window.isZoomed() {
+            window.zoom(None);
+        }
+    }
+}
+
+pub fn minimize() {
+    if let Some(window) = window() {
+        window.miniaturize(None);
+    }
+}

@@ -135,3 +135,110 @@ pub extern "C" fn Photino_SetResourceHandler(
 
     host::set_resource_handler(handler);
 }
+
+// The WebView2 runtime, which only Windows has: on the other platforms the checks answer what is
+// true there instead of failing.
+
+/// Whether the WebView2 runtime this build would use is installed.
+#[no_mangle]
+pub extern "C" fn Photino_IsWebView2RuntimeAvailable() -> u8 {
+    u8::from(host::webview2_available())
+}
+
+/// Makes sure a runtime is available, installing it when the managed side allowed that.
+#[no_mangle]
+pub extern "C" fn Photino_EnsureWebView2RuntimeAvailable() -> u8 {
+    u8::from(host::ensure_webview2_runtime())
+}
+
+/// Allows the runtime to be installed when it is missing. Disabled by default.
+#[no_mangle]
+pub extern "C" fn Photino_SetWebView2RuntimeInstallAllowed(allowed: u8) {
+    host::set_webview2_runtime_install_allowed(allowed != 0);
+}
+
+/// Points the runtime at a fixed-version deployment instead of the installed one.
+#[no_mangle]
+pub extern "C" fn Photino_SetWebView2RuntimePath(path: *const c_char) {
+    host::set_webview2_runtime_path(&string(path));
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetZoomEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
+    let enabled = enabled != 0;
+    update_settings(|settings| settings.zoom_enabled = enabled);
+    host::set_zoom_enabled(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetZoomEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(setting(|settings| settings.zoom_enabled), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetStatusBarEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
+    let enabled = enabled != 0;
+    update_settings(|settings| settings.status_bar = enabled);
+    host::set_status_bar(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetStatusBarEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(setting(|settings| settings.status_bar), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetGeneralAutofillEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
+    let enabled = enabled != 0;
+    update_settings(|settings| settings.general_autofill = enabled);
+    host::set_general_autofill(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetGeneralAutofillEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(setting(|settings| settings.general_autofill), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetPasswordAutosaveEnabled(instance: *mut c_void, enabled: u8) {
+    let _scope = host::scope(instance);
+
+    let enabled = enabled != 0;
+    update_settings(|settings| settings.password_autosave = enabled);
+    host::set_password_autosave(enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetPasswordAutosaveEnabled(instance: *mut c_void, enabled: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(setting(|settings| settings.password_autosave), enabled);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetReputationCheckingRequired(instance: *mut c_void, required: u8) {
+    let _scope = host::scope(instance);
+
+    let required = required != 0;
+    update_settings(|settings| settings.reputation_checking = required);
+    host::set_reputation_checking(required);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_GetReputationCheckingRequired(instance: *mut c_void, required: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(setting(|settings| settings.reputation_checking), required);
+}

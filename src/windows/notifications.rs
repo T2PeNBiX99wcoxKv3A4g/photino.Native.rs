@@ -20,6 +20,7 @@ use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
 use super::shortcuts;
 use super::{trace, with};
+use crate::dispatch;
 use crate::NotificationCallback;
 
 /// The application id Windows attributes toasts to, set from the managed side. Empty means "ask the
@@ -32,6 +33,8 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// One toast on its way to the platform: the plain notification carries empty extras.
 pub(super) struct Notification {
+    /// The application-level identifier, or 0 for a notification that predates them.
+    pub id: i32,
     pub title: String,
     pub body: String,
     pub action: String,
@@ -44,6 +47,7 @@ pub(super) struct Notification {
 impl Notification {
     pub fn plain(title: &str, body: &str) -> Self {
         Self {
+            id: 0,
             title: title.to_string(),
             body: body.to_string(),
             action: String::new(),
@@ -55,6 +59,48 @@ impl Notification {
     }
 }
 
+/// Shows a notification the application owns, reporting its events through the dispatcher.
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str) -> Result<(), i32> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return Err(0);
+    }
+
+    // SAFETY: no window is needed; a toast only needs the application id.
+    let app_id = crate::dispatch::notification_id();
+
+    let app_id = if app_id.is_empty() {
+        crate::dispatch::app_name()
+    } else {
+        app_id
+    };
+
+    if app_id.is_empty() {
+        return Err(-2);
+    }
+
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+    let icon = if icon.is_empty() {
+        crate::dispatch::app_icon()
+    } else {
+        icon.to_string()
+    };
+
+    if !register_app_id(&app_id, &app_id, Some(icon.as_str()).filter(|value| !value.is_empty())) {
+        trace("toast: the application id could not be registered");
+    }
+
+    let mut notification = Notification::plain(title, body);
+    notification.id = id;
+    notification.image = icon;
+
+    if show_toast(&app_id, &notification) {
+        Ok(())
+    } else {
+        Err(-3)
+    }
+}
+
 /// The toasts that are still on screen or in the notification centre. Windows raises a click long
 /// after `Show` returned, on an event that only fires while the object is alive.
 struct Live {
@@ -63,6 +109,16 @@ struct Live {
     notification: ToastNotification,
     #[allow(dead_code)]
     handler: Option<TypedEventHandler<ToastNotification, IInspectable>>,
+    #[allow(dead_code)]
+    dismissed: Option<
+        TypedEventHandler<
+            ToastNotification,
+            windows::UI::Notifications::ToastDismissedEventArgs,
+        >,
+    >,
+    #[allow(dead_code)]
+    failed:
+        Option<TypedEventHandler<ToastNotification, windows::UI::Notifications::ToastFailedEventArgs>>,
 }
 
 // SAFETY: both are agile WinRT objects. The handler only ever calls a managed function, which is
@@ -154,35 +210,92 @@ pub(super) fn show_toast(app_id: &str, notification: &Notification) -> bool {
         return false;
     };
 
-    let handler = match notification.callback {
-        Some(callback) => {
-            let handler =
-                TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
-                    let argument = activation_argument(args.as_ref());
+    let mut handler = None;
+    let mut dismissed = None;
+    let mut failed = None;
 
-                    trace(&format!(
-                        "toast: activated class={:?} argument={argument:?}",
-                        args.as_ref()
-                            .and_then(|args| args.GetRuntimeClassName().ok())
-                            .map(|name| name.to_string())
-                            .unwrap_or_default()
-                    ));
+    if notification.id != 0 || notification.callback.is_some() {
+        let id = notification.id;
+        let legacy = notification.callback;
+        let has_button = !notification.button.is_empty();
+        let action = notification.action.clone();
 
+        let activated =
+            TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
+                let argument = activation_argument(args.as_ref());
+
+                trace(&format!(
+                    "toast: activated class={:?} argument={argument:?}",
+                    args.as_ref()
+                        .and_then(|args| args.GetRuntimeClassName().ok())
+                        .map(|name| name.to_string())
+                        .unwrap_or_default()
+                ));
+
+                if id != 0 {
+                    if has_button && argument == action {
+                        dispatch::notification_action(id, 0);
+                    } else if argument.is_empty() {
+                        dispatch::notification_activated(id);
+                    } else {
+                        dispatch::notification_input(id, &argument);
+                    }
+                } else if let Some(callback) = legacy {
                     invoke(callback, &argument);
+                }
 
-                    Ok(())
-                });
+                Ok(())
+            });
 
-            match toast.Activated(&handler) {
-                Ok(_) => Some(handler),
+        match toast.Activated(&activated) {
+            Ok(_) => handler = Some(activated),
+            Err(error) => trace(&format!("toast: could not listen for a click ({error:?})")),
+        }
+
+        if id != 0 {
+            let dismissed_handler = TypedEventHandler::<
+                ToastNotification,
+                windows::UI::Notifications::ToastDismissedEventArgs,
+            >::new(move |_, args| {
+                let reason = match &*args {
+                    Some(args) => args
+                        .Reason()
+                        .map(dismissal_reason)
+                        .unwrap_or(crate::abi::DISMISS_UNKNOWN),
+                    None => crate::abi::DISMISS_UNKNOWN,
+                };
+
+                dispatch::notification_dismissed(id, reason);
+
+                Ok(())
+            });
+
+            match toast.Dismissed(&dismissed_handler) {
+                Ok(_) => dismissed = Some(dismissed_handler),
                 Err(error) => {
-                    trace(&format!("toast: could not listen for a click ({error:?})"));
-                    None
+                    trace(&format!("toast: could not listen for a dismissal ({error:?})"))
                 }
             }
+
+            let failed_handler = TypedEventHandler::<
+                ToastNotification,
+                windows::UI::Notifications::ToastFailedEventArgs,
+            >::new(move |_, args| {
+                if let Some(args) = &*args {
+                    trace(&format!("toast: failed {:?}", args.ErrorCode()));
+                }
+
+                dispatch::notification_failed(id);
+
+                Ok(())
+            });
+
+            match toast.Failed(&failed_handler) {
+                Ok(_) => failed = Some(failed_handler),
+                Err(error) => trace(&format!("toast: could not listen for a failure ({error:?})")),
+            }
         }
-        None => None,
-    };
+    }
 
     let id = HSTRING::from(app_id);
 
@@ -208,6 +321,8 @@ pub(super) fn show_toast(app_id: &str, notification: &Notification) -> bool {
         live.push(Live {
             notification: toast,
             handler,
+            dismissed,
+            failed,
         });
     }
 
@@ -421,4 +536,16 @@ fn escape_xml(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+/// The reason a toast went away, in the values the managed side knows.
+fn dismissal_reason(reason: windows::UI::Notifications::ToastDismissalReason) -> u8 {
+    use windows::UI::Notifications::ToastDismissalReason;
+
+    match reason {
+        ToastDismissalReason::UserCanceled => crate::abi::DISMISS_USER,
+        ToastDismissalReason::ApplicationHidden => crate::abi::DISMISS_APPLICATION,
+        ToastDismissalReason::TimedOut => crate::abi::DISMISS_TIMEOUT,
+        _ => crate::abi::DISMISS_UNKNOWN,
+    }
 }

@@ -7,18 +7,20 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 
-pub type ClosingCallback = extern "C" fn() -> u8;
-pub type VoidCallback = extern "C" fn();
-pub type SizeCallback = extern "C" fn(c_int, c_int);
-pub type MessageCallback = extern "C" fn(*const c_char);
+mod abi;
+mod dispatch;
+
+pub use abi::*;
+
+// The callbacks that are still shaped like a plain C function: they are registered per feature
+// (tray, hot key, monitors, resource answer) rather than per window, so they carry no handler state.
+/// The legacy notification click, which carries the activation argument as a string.
 pub type NotificationCallback = extern "C" fn(*const c_char);
+pub type Action = extern "C" fn();
 /// Called with the id of the tray menu entry that was chosen, or "default" for a click on the icon.
 pub type TrayCallback = extern "C" fn(*const c_char);
 /// Called when a registered global hot key is pressed.
 pub type HotkeyCallback = extern "C" fn();
-pub type PopupCallback =
-    extern "C" fn(*const c_char, *const c_char, c_int, c_int, c_int, c_int) -> u8;
-pub type Action = extern "C" fn();
 pub type MonitorsCallback = extern "C" fn(*const Monitor) -> c_int;
 
 #[repr(C)]
@@ -155,77 +157,6 @@ pub unsafe fn free_answer(answer: *mut WebResourceResponse, free: unsafe fn(*mut
     free(answer.cast());
 }
 
-/// The handler set with `Photino_SetResourceHandler`, per window: a scheme request is answered by
-/// the window whose page asked, and the constructor's legacy handler is the fallback.
-#[repr(C)]
-pub struct PhotinoInitParams {
-    pub start_string: *const c_char,
-    pub start_url: *const c_char,
-    pub title: *const c_char,
-    pub window_icon_file: *const c_char,
-    pub temporary_files_path: *const c_char,
-    pub user_agent: *const c_char,
-    pub browser_control_init_parameters: *const c_char,
-    pub notification_registration_id: *const c_char,
-    pub native_parent: *mut c_void,
-    pub closing_handler: Option<ClosingCallback>,
-    pub focus_in_handler: Option<VoidCallback>,
-    pub focus_out_handler: Option<VoidCallback>,
-    pub resized_handler: Option<SizeCallback>,
-    pub maximized_handler: Option<VoidCallback>,
-    pub restored_handler: Option<VoidCallback>,
-    pub minimized_handler: Option<VoidCallback>,
-    pub moved_handler: Option<SizeCallback>,
-    pub web_message_received_handler: Option<MessageCallback>,
-    pub popup_requested_handler: Option<PopupCallback>,
-    pub custom_scheme_names: [*const c_char; 16],
-    pub custom_scheme_handler: Option<ResourceCallback>,
-    pub left: c_int,
-    pub top: c_int,
-    pub width: c_int,
-    pub height: c_int,
-    pub zoom: c_int,
-    pub min_width: c_int,
-    pub min_height: c_int,
-    pub max_width: c_int,
-    pub max_height: c_int,
-    pub center_on_initialize: u8,
-    pub chromeless: u8,
-    pub transparent: u8,
-    pub context_menu_enabled: u8,
-    pub dev_tools_enabled: u8,
-    pub full_screen: u8,
-    pub maximized: u8,
-    pub minimized: u8,
-    pub resizable: u8,
-    pub topmost: u8,
-    pub use_os_default_location: u8,
-    pub use_os_default_size: u8,
-    pub grant_browser_permissions: u8,
-    pub media_autoplay_enabled: u8,
-    pub file_system_access_enabled: u8,
-    pub web_security_enabled: u8,
-    pub javascript_clipboard_access_enabled: u8,
-    pub media_stream_enabled: u8,
-    pub smooth_scrolling_enabled: u8,
-    pub ignore_certificate_errors_enabled: u8,
-    pub notifications_enabled: u8,
-    pub browser_accelerator_keys_enabled: u8,
-}
-
-fn text(value: *const c_char) -> Option<String> {
-    if value.is_null() {
-        return None;
-    }
-
-    // SAFETY: the managed side always passes a NUL-terminated UTF-8 string.
-    Some(
-        unsafe { CStr::from_ptr(value) }
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
 /// Everything the constructor was told, for the getters the managed side may call later.
 #[derive(Clone, Default)]
 pub struct Settings {
@@ -243,6 +174,12 @@ pub struct Settings {
     pub ignore_certificate_errors: bool,
     pub notifications: bool,
     pub browser_accelerator_keys: bool,
+    pub zoom_enabled: bool,
+    pub status_bar: bool,
+    pub general_autofill: bool,
+    pub password_autosave: bool,
+    pub reputation_checking: bool,
+    pub zoom: c_int,
 }
 
 static SETTINGS: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
@@ -263,6 +200,12 @@ pub fn store_settings(params: &PhotinoInitParams) {
         ignore_certificate_errors: params.ignore_certificate_errors_enabled != 0,
         notifications: params.notifications_enabled != 0,
         browser_accelerator_keys: params.browser_accelerator_keys_enabled != 0,
+        zoom_enabled: params.zoom_enabled != 0,
+        status_bar: params.status_bar_enabled != 0,
+        general_autofill: params.general_autofill_enabled != 0,
+        password_autosave: params.password_autosave_enabled != 0,
+        reputation_checking: params.reputation_checking_required != 0,
+        zoom: if params.zoom > 0 { params.zoom } else { 100 },
     };
 
     if let Ok(mut slot) = SETTINGS.lock() {

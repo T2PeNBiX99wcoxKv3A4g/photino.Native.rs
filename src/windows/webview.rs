@@ -5,7 +5,7 @@ use super::*;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Profile2,
-    ICoreWebView2Settings3, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_3,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_3,
     COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -305,4 +305,63 @@ pub fn clear_browser_autofill() {
 
         let _ = profile.ClearBrowsingData(kinds, &handler);
     }
+}
+
+/// Settings that live on the WebView2 object, applied to a browser that already exists. The stored
+/// copy is what the getters read, so a setting survives a released and re-attached browser.
+fn apply_setting(change: impl FnOnce(&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings)) {
+    let Some(webview) = webview() else {
+        return;
+    };
+
+    // SAFETY: the web view is alive for this call.
+    if let Ok(settings) = unsafe { webview.Settings() } {
+        change(&settings);
+    }
+}
+
+pub fn set_zoom_enabled(enabled: bool) {
+    update_settings(|settings| settings.zoom_enabled = enabled);
+
+    apply_setting(|settings| {
+        let _ = unsafe { settings.SetIsZoomControlEnabled(enabled) };
+    });
+}
+
+pub fn set_status_bar(enabled: bool) {
+    update_settings(|settings| settings.status_bar = enabled);
+
+    apply_setting(|settings| {
+        let _ = unsafe { settings.SetIsStatusBarEnabled(enabled) };
+    });
+}
+
+pub fn set_general_autofill(enabled: bool) {
+    update_settings(|settings| settings.general_autofill = enabled);
+
+    apply_setting(|settings| {
+        if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+            let _ = unsafe { settings4.SetIsGeneralAutofillEnabled(enabled) };
+        }
+    });
+}
+
+pub fn set_password_autosave(enabled: bool) {
+    update_settings(|settings| settings.password_autosave = enabled);
+
+    apply_setting(|settings| {
+        if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+            let _ = unsafe { settings4.SetIsPasswordAutosaveEnabled(enabled) };
+        }
+    });
+}
+
+pub fn set_reputation_checking(required: bool) {
+    update_settings(|settings| settings.reputation_checking = required);
+
+    apply_setting(|settings| {
+        if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
+            let _ = unsafe { settings8.SetIsReputationCheckingRequired(required) };
+        }
+    });
 }
