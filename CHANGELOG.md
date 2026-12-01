@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.4.1..v0.4.2) - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(macos)* Read the web view url in an unsafe block - ([abaccb1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/abaccb1ddfba24f6693903ea0155f825a2ef313e))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([5b290e3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/5b290e39418c3db60aa9627b5824842d20d34ebc))
+- Update version and update `CHANGELOG.md` - ([3c19309](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/3c19309f3e51f0110e3bcc24c0b4209444ec4301))
+
+
 ## [0.4.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.4.0..v0.4.1) - 2026-12-01
 
 ### 🐛 Bug Fixes
