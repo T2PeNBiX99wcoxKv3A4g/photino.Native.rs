@@ -302,7 +302,8 @@ fn on_web_message(message: &str) {
         return;
     };
 
-    let uri = with(|window| window.view.URL())
+    // SAFETY: the web view is alive for this call.
+    let uri = with(|window| unsafe { window.view.URL() })
         .flatten()
         .and_then(|url| url.absoluteString())
         .map(|uri| uri.to_string())
