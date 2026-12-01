@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.3.1..v0.4.0) - 2026-12-01
+
+### ⛰️  Features
+
+- *(abi)* Version the native contract and add an application dispatcher - ([6314ece](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/6314ece8178a26b6ac9b095e961ef5878af17b89))
+- Developer tools, frame-keeping chromeless windows, transparency at create - ([9547b73](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/9547b73305decda35ebcfdca5ae09bbca71e6066))
+- Drag regions for chromeless Linux windows, macOS navigation, network WebView2 install - ([9ac4175](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/9ac4175158f5a18d305bb04ca294bb1d26f30b9c))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([668cae4](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/668cae40e47d354947610ab2e8f32737e13a3c2c))
+- Update version and update `CHANGELOG.md` - ([c7edb1f](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/c7edb1f51d697b599aacafff067820761c5df30e))
+
+
 ## [0.3.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.3.0..v0.3.1) - 2026-11-30
 
 ### ⚙️ Miscellaneous Tasks
