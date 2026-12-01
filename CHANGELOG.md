@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.2..v0.5.3) - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(linux)* Report the tray primary click through a session-bus filter - ([145eb6b](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/145eb6bb393b6fe27d76958200c67a75284a88ee))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([8c655b7](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/8c655b7f79477bf6eae1171523a3b9a9561bafb7))
+- Update version and update `CHANGELOG.md` - ([6860c91](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/6860c914cd3e2345692ffb5de390234f8fe80807))
+
+
 ## [0.5.2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.1..v0.5.2) - 2026-12-01
 
 ### 🐛 Bug Fixes
