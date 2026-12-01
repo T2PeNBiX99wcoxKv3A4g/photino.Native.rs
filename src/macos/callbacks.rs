@@ -77,7 +77,6 @@ pub fn set_permission_requested_callback(callback: Option<PermissionCallback>) {
 pub fn set_process_failed_callback(callback: Option<ProcessFailedCallback>) {
     update(|callbacks| callbacks.process_failed = callback);
 }
-}
 
 /// Replaces one callback, which the delegates read on the next event.
 fn update(change: impl FnOnce(&mut Callbacks)) {
