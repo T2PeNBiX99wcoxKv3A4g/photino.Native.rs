@@ -4,8 +4,7 @@ use super::profile_identifier;
 use super::*;
 use objc2_web_kit::{
     WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebViewConfiguration,
-    WKWindowFeatures,
+    WKNavigationDelegate, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate,
 };
 
 define_class!(
@@ -37,20 +36,6 @@ define_class!(
             };
 
             decision.call((answer,));
-        }
-
-        /// `target="_blank"` and `window.open()`: the application decides, and Photino never lets
-        /// the page open a browser window of its own.
-        #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
-        unsafe fn create_web_view(
-            &self,
-            web_view: &WKWebView,
-            _configuration: &WKWebViewConfiguration,
-            action: &WKNavigationAction,
-            _features: &WKWindowFeatures,
-        ) -> Option<Retained<WKWebView>> {
-            report_popup(web_view, action);
-            None
         }
     }
 );
@@ -367,7 +352,8 @@ pub(super) fn attach_navigation_delegate(id: u64, web_view: &WKWebView) {
 
     let delegate = NavigationDelegate::new(mtm);
 
-    web_view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // SAFETY: the web view is alive for this call, and the delegate is kept alive in the map below.
+    unsafe { web_view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
 
     NAVIGATION_DELEGATES.with(|slot| {
         slot.borrow_mut().insert(id, delegate);
@@ -379,22 +365,6 @@ pub(super) fn forget_navigation_delegate(id: u64) {
     NAVIGATION_DELEGATES.with(|slot| {
         slot.borrow_mut().remove(&id);
     });
-}
-
-/// Reports a `target="_blank"` request through the window's UI delegate, which is where AppKit
-/// asks for the new web view. The permission delegate also answers this, so the method lives with
-/// it; this entry point only documents the pairing.
-pub(super) fn report_popup(web_view: &WKWebView, action: &WKNavigationAction) {
-    let _scope = id_of_view(web_view).map(scope_id);
-
-    let uri = action
-        .request()
-        .URL()
-        .and_then(|url| url.absoluteString())
-        .map(|uri| uri.to_string())
-        .unwrap_or_default();
-
-    let _ = report_new_window_requested(&uri);
 }
 
 /// Makes the web view inspectable from Safari's Web Inspector. AppKit has no call that opens the

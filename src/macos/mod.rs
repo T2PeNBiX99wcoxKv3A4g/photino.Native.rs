@@ -303,6 +303,7 @@ fn on_web_message(message: &str) {
     };
 
     let uri = with(|window| window.view.URL())
+        .flatten()
         .and_then(|url| url.absoluteString())
         .map(|uri| uri.to_string())
         .unwrap_or_default();
