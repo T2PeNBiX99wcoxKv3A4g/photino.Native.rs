@@ -19,9 +19,11 @@ use objc2_foundation::{
     NSObjectProtocol, NSPoint, NSSize, NSString, NSUInteger, NSURLRequest, NSURL, NSUUID,
 };
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
+    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNTextInputNotificationAction, UNTextInputNotificationResponse, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
@@ -602,8 +604,10 @@ pub fn show_app_notification(
     body: &str,
     icon: &str,
     button: &str,
+    input_placeholder: &str,
+    input_button: &str,
 ) -> Result<(), c_int> {
-    notifications::show_app(id, title, body, icon, button)
+    notifications::show_app(id, title, body, icon, button, input_placeholder, input_button)
 }
 
 // Chromeless drag and resize regions are a Linux mechanism: AppKit starts its own move loop from

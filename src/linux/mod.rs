@@ -642,8 +642,10 @@ pub fn show_app_notification(
     body: &str,
     icon: &str,
     button: &str,
+    input_placeholder: &str,
+    input_button: &str,
 ) -> Result<(), c_int> {
-    notifications::show_app(id, title, body, icon, button)
+    notifications::show_app(id, title, body, icon, button, input_placeholder, input_button)
 }
 
 fn in_layout_range(

@@ -61,7 +61,18 @@ define_class!(
                 .and_then(|rest| rest.split('-').next())
                 .and_then(|id| id.parse::<i32>().ok())
             {
-                crate::dispatch::notification_activated(id);
+                match response.actionIdentifier().to_string().as_str() {
+                    "action0" => crate::dispatch::notification_action(id, 0),
+                    "input" => {
+                        // SAFETY: an input action produces an UNTextInputNotificationResponse.
+                        let input: &UNTextInputNotificationResponse = unsafe {
+                            &*(response as *const UNNotificationResponse).cast()
+                        };
+                        crate::dispatch::notification_input(id, &input.userText().to_string());
+                    }
+                    _ => crate::dispatch::notification_activated(id),
+                }
+
                 completion_handler.call(());
                 return;
             }
@@ -204,7 +215,7 @@ fn show_notification_via_osascript(title: &str, body: &str) -> bool {
 }
 
 /// Shows a notification the application owns, reporting its events through the dispatcher.
-pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> Result<(), i32> {
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str, input_placeholder: &str, input_button: &str) -> Result<(), i32> {
     let _ = icon;
 
     if !NOTIFICATION_ENABLED.with(|slot| slot.get()) {
@@ -237,6 +248,50 @@ pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> R
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
+
+    // A button or a text field needs a category; AppKit shows the actions it was registered with.
+    if !button.is_empty() || !input_placeholder.is_empty() {
+        let mut actions: Vec<&UNNotificationAction> = Vec::new();
+        let button_action;
+
+        if !button.is_empty() {
+            button_action = UNNotificationAction::actionWithIdentifier_title_options(
+                &NSString::from_str("action0"),
+                &NSString::from_str(button),
+                UNNotificationActionOptions::Foreground,
+            );
+            actions.push(&button_action);
+        }
+
+        let input_action;
+
+        if !input_placeholder.is_empty() {
+            let send = if input_button.is_empty() {
+                "Send"
+            } else {
+                input_button
+            };
+
+            input_action = UNTextInputNotificationAction::actionWithIdentifier_title_options_textInputButtonTitle_textInputPlaceholder(
+                &NSString::from_str("input"),
+                &NSString::from_str(send),
+                UNNotificationActionOptions::Foreground,
+                &NSString::from_str(send),
+                &NSString::from_str(input_placeholder),
+            );
+            actions.push(&input_action);
+        }
+
+        let category = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+            &NSString::from_str("photino"),
+            &NSArray::from_slice(&actions),
+            &NSArray::<NSString>::new(),
+            UNNotificationCategoryOptions::empty(),
+        );
+
+        center.setNotificationCategories(&NSSet::from_slice(&[&*category]));
+        content.setCategoryIdentifier(&NSString::from_str("photino"));
+    }
 
     let identifier = format!(
         "photino-notification-{id}-{}",

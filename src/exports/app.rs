@@ -155,7 +155,7 @@ pub extern "C" fn Photino_App_ShowNotification(
 
     let id = dispatch::next_notification_id();
 
-    match host::show_app_notification(id, &title, &body, &icon, "") {
+    match host::show_app_notification(id, &title, &body, &icon, "", "", "") {
         Ok(()) => id,
         Err(code) => code,
     }
@@ -230,7 +230,15 @@ pub extern "C" fn Photino_App_ShowNotificationEx(
 
     let id = dispatch::next_notification_id();
 
-    match host::show_app_notification(id, &title, &body, &icon, &button) {
+    match host::show_app_notification(
+        id,
+        &title,
+        &body,
+        &icon,
+        &button,
+        &string(params.input_placeholder),
+        &string(params.input_button_label),
+    ) {
         Ok(()) => id,
         Err(code) => code,
     }

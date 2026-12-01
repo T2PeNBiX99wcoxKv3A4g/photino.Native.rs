@@ -39,6 +39,10 @@ pub(super) struct Notification {
     pub body: String,
     pub action: String,
     pub button: String,
+    /// A text field the reply reports; empty when there is none.
+    pub input_placeholder: String,
+    /// The button that sends the text field.
+    pub input_button: String,
     pub image: String,
     pub attribution: String,
     pub callback: Option<NotificationCallback>,
@@ -52,6 +56,8 @@ impl Notification {
             body: body.to_string(),
             action: String::new(),
             button: String::new(),
+            input_placeholder: String::new(),
+            input_button: String::new(),
             image: String::new(),
             attribution: String::new(),
             callback: None,
@@ -60,7 +66,7 @@ impl Notification {
 }
 
 /// Shows a notification the application owns, reporting its events through the dispatcher.
-pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> Result<(), i32> {
+pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str, input_placeholder: &str, input_button: &str) -> Result<(), i32> {
     if !ENABLED.load(Ordering::Relaxed) {
         return Err(0);
     }
@@ -97,6 +103,11 @@ pub fn show_app(id: i32, title: &str, body: &str, icon: &str, button: &str) -> R
     if !button.is_empty() {
         notification.button = button.to_string();
         notification.action = "action".to_string();
+    }
+
+    if !input_placeholder.is_empty() {
+        notification.input_placeholder = input_placeholder.to_string();
+        notification.input_button = input_button.to_string();
     }
 
     if show_toast(&app_id, &notification) {
@@ -238,7 +249,9 @@ pub(super) fn show_toast(app_id: &str, notification: &Notification) -> bool {
                 ));
 
                 if id != 0 {
-                    if has_button && argument == action {
+                    if let Some(text) = user_input(args.as_ref()) {
+                        dispatch::notification_input(id, &text);
+                    } else if has_button && argument == action {
                         dispatch::notification_action(id, 0);
                     } else if argument.is_empty() {
                         dispatch::notification_activated(id);
@@ -413,7 +426,19 @@ fn toast_xml(notification: &Notification) -> String {
 
     xml.push_str("</binding></visual>");
 
-    if !notification.button.is_empty() && !notification.action.is_empty() {
+    if !notification.input_placeholder.is_empty() {
+        let label = if notification.input_button.is_empty() {
+            "Send"
+        } else {
+            &notification.input_button
+        };
+
+        xml.push_str(&format!(
+            "<actions><input id=\"input\" type=\"text\" placeHolderContent=\"{}\"/><action content=\"{}\" arguments=\"input\" activationType=\"foreground\" hint-inputId=\"input\"/></actions>",
+            escape_xml(&notification.input_placeholder),
+            escape_xml(label)
+        ));
+    } else if !notification.button.is_empty() && !notification.action.is_empty() {
         xml.push_str(&format!(
             "<actions><action content=\"{}\" arguments=\"{}\" activationType=\"foreground\"/></actions>",
             escape_xml(&notification.button),
@@ -553,4 +578,15 @@ fn dismissal_reason(reason: windows::UI::Notifications::ToastDismissalReason) ->
         ToastDismissalReason::TimedOut => crate::abi::DISMISS_TIMEOUT,
         _ => crate::abi::DISMISS_UNKNOWN,
     }
+}
+/// The text typed into a toast input field, when the toast carried one.
+fn user_input(args: Option<&IInspectable>) -> Option<String> {
+    use windows::Foundation::IStringable;
+
+    let args = args?.cast::<ToastNotificationActivatedEventArgs>().ok()?;
+    let values = args.UserInput().ok()?;
+    let value = values.Lookup(&HSTRING::from("input")).ok()?;
+    let text = value.cast::<IStringable>().ok()?.ToString().ok()?;
+
+    Some(text.to_string())
 }

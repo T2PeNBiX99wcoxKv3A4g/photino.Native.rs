@@ -39,6 +39,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSFileHandle",
     "NSBundle",
     "NSUUID",
+    "NSSet",
 ] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
@@ -92,6 +93,8 @@ objc2-user-notifications = { version = "0.3", features = [
     "UNNotificationContent",
     "UNNotificationRequest",
     "UNNotificationResponse",
+    "UNNotificationAction",
+    "UNNotificationCategory",
     "UNNotificationTrigger",
     "block2",
 ] }

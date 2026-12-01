@@ -1199,8 +1199,10 @@ pub fn show_app_notification(
     body: &str,
     icon: &str,
     button: &str,
+    input_placeholder: &str,
+    input_button: &str,
 ) -> Result<(), c_int> {
-    notifications::show_app(id, title, body, icon, button)
+    notifications::show_app(id, title, body, icon, button, input_placeholder, input_button)
 }
 
 pub fn set_tray_icon(
@@ -1247,6 +1249,8 @@ pub fn show_notification_ex(
         body: body.to_string(),
         action: action.to_string(),
         button: button.to_string(),
+        input_placeholder: String::new(),
+        input_button: String::new(),
         image: image.to_string(),
         attribution: attribution.to_string(),
         callback,
