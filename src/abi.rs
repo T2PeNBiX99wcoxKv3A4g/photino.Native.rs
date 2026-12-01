@@ -145,6 +145,10 @@ pub struct PhotinoInitParams {
     pub general_autofill_enabled: u8,
     pub password_autosave_enabled: u8,
     pub reputation_checking_required: u8,
+
+    /// Chromeless, but keep the platform frame: the shell and tiling window managers still see a
+    /// normal window, and only the title bar goes away. Windows only for now.
+    pub chromeless_keep_frame: u8,
 }
 
 /// The application lifetime callbacks, handed over once.

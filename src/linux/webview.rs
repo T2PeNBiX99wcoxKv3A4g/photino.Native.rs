@@ -136,3 +136,26 @@ pub fn set_dev_tools(enabled: bool) {
         }
     });
 }
+
+/// Opens the WebKit inspector window. Returns false when there is no page to inspect yet.
+pub fn open_dev_tools() -> bool {
+    use glib::translate::ToGlibPtr;
+
+    let Some(view) = with(|window| window.view.clone()) else {
+        return false;
+    };
+
+    // SAFETY: the web view is alive for this call; the inspector belongs to it.
+    unsafe {
+        let inspector =
+            webkit2gtk::ffi::webkit_web_view_get_inspector(view.to_glib_none().0);
+
+        if inspector.is_null() {
+            return false;
+        }
+
+        webkit2gtk::ffi::webkit_web_inspector_show(inspector);
+    }
+
+    true
+}

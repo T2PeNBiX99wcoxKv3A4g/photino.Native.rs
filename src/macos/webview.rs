@@ -396,3 +396,16 @@ pub(super) fn report_popup(web_view: &WKWebView, action: &WKNavigationAction) {
 
     let _ = report_new_window_requested(&uri);
 }
+
+/// Makes the web view inspectable from Safari's Web Inspector. AppKit has no call that opens the
+/// inspector itself, so this only makes it possible; the return value says whether it was enabled.
+pub fn open_dev_tools() -> bool {
+    let Some(view) = webview() else {
+        return false;
+    };
+
+    // SAFETY: the web view is alive for this call.
+    unsafe { view.setInspectable(true) };
+
+    false
+}

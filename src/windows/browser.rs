@@ -816,7 +816,9 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         };
 
         let fullscreen = params.full_screen != 0;
-        let windowed_style = if params.chromeless != 0 {
+        // A chromeless window is a popup, which the shell does not manage; keeping the frame is
+        // what a tiling window manager needs, and the non-client area is dropped in WM_NCCALCSIZE.
+        let windowed_style = if params.chromeless != 0 && params.chromeless_keep_frame == 0 {
             WS_POPUP
         } else {
             WS_OVERLAPPEDWINDOW
@@ -892,6 +894,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                         STATE_NORMAL
                     },
                     shown: false,
+                    chromeless_keep_frame: params.chromeless != 0 && params.chromeless_keep_frame != 0,
                     initial_loaded: false,
                     owns_loop: false,
                     attached: true,

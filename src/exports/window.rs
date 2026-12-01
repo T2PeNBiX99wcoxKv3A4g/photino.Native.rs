@@ -634,3 +634,11 @@ pub extern "C" fn Photino_SetLinuxChromelessResizeBorderThickness(
 
     host::set_chromeless_resize_border(thickness);
 }
+
+/// Opens the browser's developer tools for this window.
+#[no_mangle]
+pub extern "C" fn Photino_OpenDevTools(instance: *mut c_void) -> u8 {
+    let _scope = host::scope(instance);
+
+    u8::from(host::open_dev_tools())
+}

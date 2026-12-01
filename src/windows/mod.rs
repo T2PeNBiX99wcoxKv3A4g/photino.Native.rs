@@ -16,6 +16,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::dispatch;
@@ -46,6 +47,8 @@ pub struct Window {
     pub state: u8,
     /// Whether the window was created but not shown yet (see `Initialize`/`Show`).
     pub shown: bool,
+    /// Chromeless with the platform frame kept: only the non-client area is dropped.
+    pub chromeless_keep_frame: bool,
     /// Whether the initial page load already reported `initial_content_loaded`.
     pub initial_loaded: bool,
     /// Whether destroying this window ends the process. The window that pumps the message loop
@@ -779,6 +782,34 @@ unsafe extern "system" fn wnd_proc(
 
             LRESULT(0)
         }
+        WM_NCCALCSIZE => {
+            // Chromeless with the frame kept: the client area covers the whole window, so the title
+            // bar the interface draws replaces the native one while the frame stays.
+            if with(|window| window.chromeless_keep_frame).unwrap_or(false) {
+                if wparam.0 != 0 {
+                    // A maximized window is inflated by the frame, so keep it in the work area.
+                    // SAFETY: the system passes NCCALCSIZE_PARAMS for this form of the message.
+                    unsafe {
+                        if IsZoomed(hwnd).as_bool() {
+                            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                            let mut info = MONITORINFO {
+                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+
+                            if !monitor.0.is_null() && GetMonitorInfoW(monitor, &mut info).as_bool() {
+                                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                                params.rgrc[0] = info.rcWork;
+                            }
+                        }
+                    }
+                }
+
+                return LRESULT(0);
+            }
+
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
@@ -1005,7 +1036,7 @@ pub use resources::{register_schemes, reply_resource, set_resource_handler};
 pub use webview::{
     clear_browser_autofill, execute_script, get_zoom, invoke, navigate_to_string, navigate_to_url,
     send_web_message, set_browser_accelerator_keys, set_context_menu, set_dev_tools,
-    set_general_autofill, set_grant_browser_permissions, set_page_suspended,
+    open_dev_tools, set_general_autofill, set_grant_browser_permissions, set_page_suspended,
     set_password_autosave, set_reputation_checking, set_status_bar, set_transparent, set_zoom,
     set_zoom_enabled,
 };

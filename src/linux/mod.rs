@@ -499,9 +499,9 @@ pub use resources::{register_schemes, reply_resource, set_resource_handler};
 pub use shortcuts::{create_shortcut, shortcut_app_id, shortcut_target};
 pub use tray::{remove_tray_icon, set_tray_icon};
 pub use webview::{
-    clear_browser_autofill, execute_script, invoke, navigate_to_string, navigate_to_url, prewarm,
-    send_web_message, set_browser_accelerator_keys, set_context_menu, set_dev_tools,
-    set_grant_browser_permissions, set_page_suspended,
+    clear_browser_autofill, execute_script, invoke, navigate_to_string, navigate_to_url,
+    open_dev_tools, prewarm, send_web_message, set_browser_accelerator_keys, set_context_menu,
+    set_dev_tools, set_grant_browser_permissions, set_page_suspended,
 };
 pub use window::{
     activate, center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,

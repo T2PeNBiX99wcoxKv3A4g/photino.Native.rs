@@ -365,3 +365,13 @@ pub fn set_reputation_checking(required: bool) {
         }
     });
 }
+
+/// Opens the browser's own developer tools. Returns false when there is no page to inspect yet.
+pub fn open_dev_tools() -> bool {
+    let Some(webview) = webview() else {
+        return false;
+    };
+
+    // SAFETY: the web view is alive for this call.
+    unsafe { webview.OpenDevToolsWindow().is_ok() }
+}

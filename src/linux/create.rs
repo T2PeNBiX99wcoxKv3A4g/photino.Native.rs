@@ -487,6 +487,12 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         super::window::install_chromeless_handlers(id);
     }
 
+    // A transparent window needs an RGBA visual before it is shown; the setter would otherwise have
+    // to be called from managed code after the window exists.
+    if params.transparent != 0 {
+        super::window::set_transparent(true);
+    }
+
     // A tray icon requested while the app was starting can be built now that the toolkit is
     // up and this thread owns it.
     let _ = tray::build_pending_tray();
