@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.4.0..v0.4.1) - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(macos)* Repair the navigation delegate and the web message callback - ([7510eae](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/7510eaeadd51157e06c37f55531fe6e86ab5ae6b))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([35d14bd](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/35d14bdffea1dc785f14160fd500df7bf9565c1b))
+- Update version and update `CHANGELOG.md` - ([7f73ce9](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/7f73ce90c37802637259b5478994e808c4240964))
+
+
 ## [0.4.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.3.1..v0.4.0) - 2026-12-01
 
 ### ⛰️  Features
