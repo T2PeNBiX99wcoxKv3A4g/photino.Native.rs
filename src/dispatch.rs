@@ -7,7 +7,7 @@
 // handler is never called from a worker thread by accident.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -169,11 +169,6 @@ pub fn notifications_enabled() -> bool {
     NOTIFICATIONS_ENABLED.load(Ordering::Acquire)
 }
 
-pub fn set_notifications_enabled(enabled: bool) {
-    NOTIFICATIONS_ENABLED.store(enabled, Ordering::Release);
-}
-
-/// Identifiers start at 1 and stay positive, so 0 is never a live notification.
 pub fn next_notification_id() -> c_int {
     let id = NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed);
 
@@ -467,13 +462,3 @@ pub fn notification_failed(id: c_int) {
     }
 }
 
-/// The application name and icon, for the platform backends that need them while showing a
-/// notification or a dialog.
-pub fn identity() -> (String, String) {
-    (app_name(), app_icon())
-}
-
-/// Reads a string argument of an application-level export.
-pub fn string(value: *const c_char) -> String {
-    text(value).unwrap_or_default()
-}

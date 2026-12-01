@@ -1045,45 +1045,156 @@ pub fn set_webview2_runtime_install_allowed(allowed: bool) {
     RUNTIME_INSTALL_ALLOWED.store(allowed, Ordering::Release);
 }
 
-/// Makes sure a runtime is available, installing it from the bootstrapper shipped beside the
-/// application when the managed side allowed that. Returns whether a runtime is available after.
+/// The Evergreen bootstrapper Microsoft publishes for WebView2.
+const WEBVIEW2_BOOTSTRAPPER_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+
+/// Where a user who wants to install it by hand is sent.
+const WEBVIEW2_DOWNLOAD_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// Makes sure a runtime is available. When the managed side allowed it, the bootstrapper is
+/// downloaded and run; either way a missing runtime ends with a dialog that offers the download
+/// page, so the application does not simply fail to open a window.
 pub fn ensure_webview2_runtime() -> bool {
     if webview2_available() {
         return true;
     }
 
-    if !RUNTIME_INSTALL_ALLOWED.load(Ordering::Acquire) {
-        return false;
+    if RUNTIME_INSTALL_ALLOWED.load(Ordering::Acquire) && install_from_network() {
+        return true;
     }
 
-    let Ok(executable) = std::env::current_exe() else {
-        return false;
-    };
-
-    let Some(folder) = executable.parent() else {
-        return false;
-    };
-
-    for name in ["MicrosoftEdgeWebView2Setup.exe", "WebView2Setup.exe"] {
-        let bootstrapper = folder.join(name);
-
-        if !bootstrapper.exists() {
-            continue;
-        }
-
-        trace(&format!("webview2: installing from {}", bootstrapper.display()));
-
-        let installed = std::process::Command::new(&bootstrapper)
-            .args(["/silent", "/install"])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-
-        if installed && webview2_available() {
-            return true;
-        }
-    }
-
-    trace("webview2: no runtime and no bootstrapper beside the application");
+    prompt_missing_runtime();
     false
+}
+
+/// Downloads the Evergreen bootstrapper into the temporary folder, runs it silently, and reports
+/// whether a runtime is there afterwards. Nothing is shipped with the application.
+fn install_from_network() -> bool {
+    let path = std::env::temp_dir().join("MicrosoftEdgeWebView2Setup.exe");
+
+    if !download(WEBVIEW2_BOOTSTRAPPER_URL, &path) {
+        trace("webview2: the bootstrapper could not be downloaded");
+        return false;
+    }
+
+    trace(&format!("webview2: installing from {}", path.display()));
+
+    let installed = std::process::Command::new(&path)
+        .args(["/silent", "/install"])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+
+    let _ = std::fs::remove_file(&path);
+
+    installed && webview2_available()
+}
+
+/// Fetches one file with WinINet, which needs no COM apartment and no extra runtime.
+fn download(url: &str, path: &std::path::Path) -> bool {
+    use std::io::Write;
+    use windows::core::w;
+    use windows::Win32::Networking::WinInet::{
+        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
+        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_DIRECT,
+    };
+
+    let Ok(mut file) = std::fs::File::create(path) else {
+        return false;
+    };
+
+    // SAFETY: every handle opened here is closed before the function returns.
+    unsafe {
+        let session = InternetOpenW(
+            w!("Photino"),
+            INTERNET_OPEN_TYPE_DIRECT.0,
+            None,
+            None,
+            0,
+        );
+
+        if session.is_null() {
+            return false;
+        }
+
+        let flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
+        let request = InternetOpenUrlW(session, &HSTRING::from(url), None, flags, None);
+
+        if request.is_null() {
+            let _ = InternetCloseHandle(session);
+            return false;
+        }
+
+        let mut buffer = [0u8; 16 * 1024];
+        let mut written = 0u64;
+
+        loop {
+            let mut read = 0u32;
+
+            if InternetReadFile(
+                request,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut read,
+            )
+            .is_err()
+            {
+                break;
+            }
+
+            if read == 0 {
+                break;
+            }
+
+            if file.write_all(&buffer[..read as usize]).is_err() {
+                written = 0;
+                break;
+            }
+
+            written += u64::from(read);
+        }
+
+        let _ = InternetCloseHandle(request);
+        let _ = InternetCloseHandle(session);
+
+        written > 0
+    }
+}
+/// Tells the user the runtime is missing, and offers the page they can install it from.
+fn prompt_missing_runtime() {
+    use windows::core::w;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, SW_SHOWNORMAL};
+
+    let text = HSTRING::from(
+        "This application needs the Microsoft Edge WebView2 Runtime to show its window.\n\n\
+         Open the download page now?",
+    );
+    let caption = HSTRING::from("WebView2 Runtime required");
+
+    // SAFETY: a plain message box, owned by no window because none exists yet.
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            &text,
+            &caption,
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+
+    if answer == IDYES {
+        let page = HSTRING::from(WEBVIEW2_DOWNLOAD_PAGE);
+
+        // SAFETY: opening a URL in the user's browser.
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &page,
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
 }

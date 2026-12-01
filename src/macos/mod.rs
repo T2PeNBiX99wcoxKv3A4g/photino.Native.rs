@@ -574,3 +574,96 @@ pub fn show_app_notification(
 ) -> Result<(), c_int> {
     notifications::show_app(id, title, body, icon)
 }
+
+// Chromeless drag and resize regions are a Linux mechanism: AppKit starts its own move loop from
+// the hit test the page asks for, so these do nothing here.
+
+pub fn set_chromeless_drag_region(_height: c_int, _left: c_int, _top: c_int, _right: c_int) {}
+
+pub fn set_chromeless_drag_regions(
+    _drag_regions: *const LayoutRegion,
+    _drag_count: c_int,
+    _no_drag_regions: *const LayoutRegion,
+    _no_drag_count: c_int,
+) {
+}
+
+pub fn set_chromeless_resize_border(_thickness: c_int) {}
+
+/// Asks the managed side whether a top-level navigation may start. Returns true to cancel.
+pub(crate) fn report_navigation_starting(uri: &str) -> bool {
+    let Some(callbacks) = callbacks() else {
+        return false;
+    };
+
+    let Some(callback) = callbacks.navigation_starting else {
+        return false;
+    };
+
+    let Ok(uri) = std::ffi::CString::new(uri) else {
+        return false;
+    };
+
+    callback(uri.as_ptr(), callbacks.state as *mut c_void) != 0
+}
+
+/// Asks the managed side whether it handled a request for a new window.
+pub(crate) fn report_new_window_requested(uri: &str) -> bool {
+    let Some(callbacks) = callbacks() else {
+        return false;
+    };
+
+    let Some(callback) = callbacks.new_window_requested else {
+        return false;
+    };
+
+    let Ok(uri) = std::ffi::CString::new(uri) else {
+        return false;
+    };
+
+    callback(uri.as_ptr(), callbacks.state as *mut c_void) != 0
+}
+
+pub(crate) fn report_content_loading(uri: &str) {
+    let Some(callbacks) = callbacks() else {
+        return;
+    };
+
+    let Some(callback) = callbacks.content_loading else {
+        return;
+    };
+
+    let Ok(uri) = std::ffi::CString::new(uri) else {
+        return;
+    };
+
+    callback(uri.as_ptr(), callbacks.state as *mut c_void);
+}
+
+/// Reports a completed top-level load, and the first one separately.
+pub(crate) fn report_content_loaded(uri: &str) {
+    let Some(callbacks) = callbacks() else {
+        return;
+    };
+
+    let first = with_mut(|window| {
+        let first = !window.initial_loaded;
+        window.initial_loaded = true;
+        first
+    })
+    .unwrap_or(false);
+
+    let Ok(uri) = std::ffi::CString::new(uri) else {
+        return;
+    };
+
+    if let Some(callback) = callbacks.content_loaded {
+        callback(uri.as_ptr(), callbacks.state as *mut c_void);
+    }
+
+    if first {
+        if let Some(callback) = callbacks.initial_content_loaded {
+            callback(uri.as_ptr(), callbacks.state as *mut c_void);
+        }
+    }
+}

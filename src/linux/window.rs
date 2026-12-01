@@ -416,3 +416,148 @@ pub fn maximize() {
 pub fn minimize() {
     set_minimized(true);
 }
+
+/// Leaves the resize border out of the web view's input region, so the window underneath receives
+/// the pointer there and can start its own resize. Wayland needs this: the compositor starts a
+/// resize from a real pointer event on the toplevel, and the web view would otherwise swallow it.
+pub fn update_input_shape() {
+    let Some((view, chromeless, border)) = with(|window| {
+        (
+            window.view.clone(),
+            window.chromeless,
+            window.resize_border,
+        )
+    }) else {
+        return;
+    };
+
+    if !chromeless || border <= 0 {
+        view.input_shape_combine_region(None);
+        return;
+    }
+
+    let width = view.allocated_width();
+    let height = view.allocated_height();
+    let border = border
+        .min((width - 1).max(0) / 2)
+        .min((height - 1).max(0) / 2);
+
+    if border <= 0 {
+        view.input_shape_combine_region(None);
+        return;
+    }
+
+    let rectangle = gtk::cairo::RectangleInt::new(
+        border,
+        border,
+        width - 2 * border,
+        height - 2 * border,
+    );
+    let region = gtk::cairo::Region::create_rectangle(&rectangle);
+
+    view.input_shape_combine_region(Some(&region));
+}
+
+/// Window-level drag and resize, for a window whose frame is drawn by the page.
+pub fn install_chromeless_handlers(id: u64) {
+    with(|window| window.window.clone()).map(|window| {
+        window.add_events(
+            gtk::gdk::EventMask::BUTTON_PRESS_MASK
+                | gtk::gdk::EventMask::POINTER_MOTION_MASK
+                | gtk::gdk::EventMask::LEAVE_NOTIFY_MASK,
+        );
+
+        window.connect_button_press_event(move |window, event| {
+            let _scope = scope_id(id);
+
+            if event.button() != 1 || !super::can_start_resize() {
+                return glib::Propagation::Proceed;
+            }
+
+            let (x, y) = event.position();
+
+            let Some(edge) = super::hit_test_resize(x as c_int, y as c_int) else {
+                return glib::Propagation::Proceed;
+            };
+
+            let (root_x, root_y) = event.root_coords().unwrap_or((x, y));
+
+            window.begin_resize_drag(edge, 1, root_x as c_int, root_y as c_int, event.time());
+            glib::Propagation::Stop
+        });
+
+        window.connect_motion_notify_event(move |window, event| {
+            let _scope = scope_id(id);
+
+            let Some(gdk_window) = window.window() else {
+                return glib::Propagation::Proceed;
+            };
+
+            let (x, y) = event.position();
+            let edge = super::hit_test_resize(x as c_int, y as c_int);
+
+            let Some(name) = super::resize_cursor(edge) else {
+                gdk_window.set_cursor(None);
+                return glib::Propagation::Proceed;
+            };
+
+            if let Some(display) = gtk::gdk::Display::default() {
+                if let Some(cursor) = gtk::gdk::Cursor::from_name(&display, name) {
+                    gdk_window.set_cursor(Some(&cursor));
+                }
+            }
+
+            glib::Propagation::Proceed
+        });
+
+        window.connect_leave_notify_event(move |window, _| {
+            if let Some(gdk_window) = window.window() {
+                gdk_window.set_cursor(None);
+            }
+
+            glib::Propagation::Proceed
+        });
+    });
+
+    with(|window| window.view.clone()).map(|view| {
+        view.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
+
+        view.connect_button_press_event(move |_, event| {
+            let _scope = scope_id(id);
+
+            if event.button() != 1 {
+                return glib::Propagation::Proceed;
+            }
+
+            let (x, y) = event.position();
+
+            if !super::hit_test_drag(x as c_int, y as c_int) || !super::can_start_drag() {
+                return glib::Propagation::Proceed;
+            }
+
+            if event.event_type() == gtk::gdk::EventType::DoubleButtonPress {
+                if get_maximized() {
+                    restore();
+                } else {
+                    set_maximized(true);
+                }
+
+                return glib::Propagation::Stop;
+            }
+
+            let Some(window) = with(|window| window.window.clone()) else {
+                return glib::Propagation::Proceed;
+            };
+
+            let (root_x, root_y) = event.root_coords().unwrap_or((x, y));
+
+            window.begin_move_drag(1, root_x as c_int, root_y as c_int, event.time());
+            glib::Propagation::Stop
+        });
+
+        view.connect_size_allocate(move |_, _| {
+            let _scope = scope_id(id);
+            update_input_shape();
+        });
+    });
+}

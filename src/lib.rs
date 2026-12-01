@@ -4,7 +4,7 @@
 //! A Rust implementation of the native half of Photino, behind the same C ABI the managed
 //! library already speaks. Linux first: the window and the page are GTK 3 and WebKitGTK 4.1.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
 mod abi;

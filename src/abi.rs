@@ -372,3 +372,22 @@ pub unsafe extern "C" fn Photino_FreeMemory(value: *mut c_void) {
 pub extern "C" fn Photino_AllocateString(size: c_int) -> *mut c_char {
     Photino_AllocateMemory(size).cast()
 }
+
+/// One area of a chromeless window's client area that starts a window move, or one that does not,
+/// described relative to the current size so it follows a resize. This is what Wayland needs: the
+/// compositor only starts a move or a resize from a real pointer event.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LayoutRegion {
+    pub width: c_int,
+    pub height: c_int,
+    pub margin_left: c_int,
+    pub margin_top: c_int,
+    pub margin_right: c_int,
+    pub margin_bottom: c_int,
+    /// 0 left, 1 center, 2 right, 3 stretch.
+    pub horizontal_alignment: u8,
+    /// 0 top, 1 center, 2 bottom, 3 stretch.
+    pub vertical_alignment: u8,
+    pub _padding: [u8; 2],
+}

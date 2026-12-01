@@ -201,6 +201,7 @@ define_class!(
                         slot.borrow_mut().remove(&id);
                     });
                     webview::forget_permission_delegate(id);
+                    webview::forget_navigation_delegate(id);
                 });
             }
 
@@ -440,8 +441,10 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
     window.setContentView(Some(&webview));
 
-    // The delegate has to be in place before the page can ask for the camera or the microphone.
+    // The delegates have to be in place before the page loads: one answers the camera and the
+    // microphone, the other reports navigation and content loads.
     webview::attach_permission_delegate(id, &webview);
+    webview::attach_navigation_delegate(id, &webview);
 
     match (text(params.start_url), text(params.start_string)) {
         (Some(url), _) => {

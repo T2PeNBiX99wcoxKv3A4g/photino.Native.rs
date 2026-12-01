@@ -2,7 +2,7 @@
 // deferred reply that follows it, becomes a WebKit response.
 
 use super::*;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 /// Registers the caller's schemes with WebKit, answering through the window that asked.
 ///
 /// Every window shares one web context, so a scheme is registered once; the handler is looked up

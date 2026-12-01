@@ -3,7 +3,9 @@
 use super::profile_identifier;
 use super::*;
 use objc2_web_kit::{
-    WKFrameInfo, WKMediaCaptureType, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate,
+    WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebViewConfiguration,
+    WKWindowFeatures,
 };
 
 define_class!(
@@ -35,6 +37,20 @@ define_class!(
             };
 
             decision.call((answer,));
+        }
+
+        /// `target="_blank"` and `window.open()`: the application decides, and Photino never lets
+        /// the page open a browser window of its own.
+        #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        unsafe fn create_web_view(
+            &self,
+            web_view: &WKWebView,
+            _configuration: &WKWebViewConfiguration,
+            action: &WKNavigationAction,
+            _features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            report_popup(web_view, action);
+            None
         }
     }
 );
@@ -261,4 +277,122 @@ pub fn set_browser_accelerator_keys(_enabled: bool) {}
 
 pub fn clear_browser_autofill() {
     // WKWebView has no API that drops the saved form values; the managed side only asks on Windows.
+}
+
+// Navigation events. WebKitGTK and WebView2 report these per page; AppKit reports them through a
+// delegate, so this one carries the window state the callbacks hand back.
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PhotinoNavigationDelegate"]
+    struct NavigationDelegate;
+
+    unsafe impl NSObjectProtocol for NavigationDelegate {}
+
+    unsafe impl WKNavigationDelegate for NavigationDelegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        unsafe fn decide_policy(
+            &self,
+            web_view: &WKWebView,
+            action: &WKNavigationAction,
+            decision: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let _scope = id_of_view(web_view).map(scope_id);
+
+            let uri = action
+                .request()
+                .URL()
+                .and_then(|url| url.absoluteString())
+                .map(|uri| uri.to_string())
+                .unwrap_or_default();
+
+            let cancel = report_navigation_starting(&uri);
+
+            decision.call((if cancel {
+                WKNavigationActionPolicy::Cancel
+            } else {
+                WKNavigationActionPolicy::Allow
+            },));
+        }
+
+        #[unsafe(method(webView:didCommitNavigation:))]
+        unsafe fn did_commit(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            let _scope = id_of_view(web_view).map(scope_id);
+
+            let uri = web_view
+                .URL()
+                .and_then(|url| url.absoluteString())
+                .map(|uri| uri.to_string())
+                .unwrap_or_default();
+
+            report_content_loading(&uri);
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        unsafe fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            let _scope = id_of_view(web_view).map(scope_id);
+
+            let uri = web_view
+                .URL()
+                .and_then(|url| url.absoluteString())
+                .map(|uri| uri.to_string())
+                .unwrap_or_default();
+
+            report_content_loaded(&uri);
+        }
+    }
+);
+
+impl NavigationDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm);
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+thread_local! {
+    /// The navigation delegate of every window, kept alive the way the other delegates are.
+    static NAVIGATION_DELEGATES:
+        RefCell<std::collections::HashMap<u64, Retained<NavigationDelegate>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Gives the web view the delegate that reports navigation, before it loads.
+pub(super) fn attach_navigation_delegate(id: u64, web_view: &WKWebView) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    let delegate = NavigationDelegate::new(mtm);
+
+    web_view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+
+    NAVIGATION_DELEGATES.with(|slot| {
+        slot.borrow_mut().insert(id, delegate);
+    });
+}
+
+/// Forgets the delegate of a window that is gone.
+pub(super) fn forget_navigation_delegate(id: u64) {
+    NAVIGATION_DELEGATES.with(|slot| {
+        slot.borrow_mut().remove(&id);
+    });
+}
+
+/// Reports a `target="_blank"` request through the window's UI delegate, which is where AppKit
+/// asks for the new web view. The permission delegate also answers this, so the method lives with
+/// it; this entry point only documents the pairing.
+pub(super) fn report_popup(web_view: &WKWebView, action: &WKNavigationAction) {
+    let _scope = id_of_view(web_view).map(scope_id);
+
+    let uri = action
+        .request()
+        .URL()
+        .and_then(|url| url.absoluteString())
+        .map(|uri| uri.to_string())
+        .unwrap_or_default();
+
+    let _ = report_new_window_requested(&uri);
 }

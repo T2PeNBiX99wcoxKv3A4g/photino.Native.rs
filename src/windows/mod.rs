@@ -18,7 +18,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::abi::*;
 use crate::dispatch;
 use crate::*;
 
@@ -982,10 +981,7 @@ pub fn set_initial_content_loaded_callback(callback: Option<TextCallbackState>) 
     update(|callbacks| callbacks.initial_content_loaded = callback);
 }
 
-/// Remembers the handler state the constructor was given, before any callback can fire.
-pub fn store_handler_state(state: *mut c_void) {
-    update(|callbacks| callbacks.state = state as usize);
-}
+
 
 // The rest of the backend, one concern per file. Everything they expose is re-exported here, so the
 // export layer keeps naming this module only, and the files find each other through these names.
@@ -1215,3 +1211,17 @@ pub fn shortcut_target(link: &str) -> Option<String> {
 pub fn shortcut_app_id(link: &str) -> Option<String> {
     shortcuts::app_id(link)
 }
+
+// Chromeless drag and resize regions are a Linux mechanism: Windows starts its own move loop from
+// the hit test the page asks for, so these do nothing here.
+pub fn set_chromeless_drag_region(_height: c_int, _left: c_int, _top: c_int, _right: c_int) {}
+
+pub fn set_chromeless_drag_regions(
+    _drag_regions: *const LayoutRegion,
+    _drag_count: c_int,
+    _no_drag_regions: *const LayoutRegion,
+    _no_drag_count: c_int,
+) {
+}
+
+pub fn set_chromeless_resize_border(_thickness: c_int) {}

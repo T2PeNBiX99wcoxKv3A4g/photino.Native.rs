@@ -461,6 +461,10 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 grant_permissions,
                 owns_loop: false,
                 context_key,
+                chromeless: params.chromeless != 0,
+                drag_regions: Vec::new(),
+                no_drag_regions: Vec::new(),
+                resize_border: if params.chromeless != 0 { 8 } else { 0 },
                 shown: show_now,
                 initial_loaded: false,
                 sized: false,
@@ -476,6 +480,12 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             },
         );
     });
+
+    // A frame drawn by the page needs the window to start its own move and resize from real pointer
+    // events, which is what Wayland requires.
+    if params.chromeless != 0 {
+        super::window::install_chromeless_handlers(id);
+    }
 
     // A tray icon requested while the app was starting can be built now that the toolkit is
     // up and this thread owns it.

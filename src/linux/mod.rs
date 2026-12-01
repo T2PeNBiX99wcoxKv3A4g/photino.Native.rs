@@ -48,6 +48,11 @@ pub struct Window {
     pub owns_loop: bool,
     /// The browser profile this window uses, which is also its `WebContext`.
     pub context_key: String,
+    /// Whether the page may draw its own frame, and the regions its title bar uses.
+    pub chromeless: bool,
+    pub drag_regions: Vec<LayoutRegion>,
+    pub no_drag_regions: Vec<LayoutRegion>,
+    pub resize_border: c_int,
     /// Whether the window was created but never shown.
     pub shown: bool,
     /// Whether the initial page load already reported `initial_content_loaded`.
@@ -462,10 +467,7 @@ pub fn set_initial_content_loaded_callback(callback: Option<TextCallbackState>) 
     update(|callbacks| callbacks.initial_content_loaded = callback);
 }
 
-/// Remembers the handler state the constructor was given, once the callbacks are stored.
-pub fn store_handler_state(state: *mut c_void) {
-    update(|callbacks| callbacks.state = state as usize);
-}
+
 
 // The rest of the backend, one concern per file. Everything they expose is re-exported here, so the
 // export layer keeps naming this module only, and the files find each other through these names.
@@ -480,6 +482,7 @@ mod webview;
 mod window;
 
 pub use create::{claim_loop, create, destroy, quit, quit_loop, run, run_loop};
+pub use window::update_input_shape;
 
 /// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WebKitGTK
 /// keeps one web process per context, so there is nothing to tear down here yet.
@@ -614,4 +617,222 @@ pub fn show_app_notification(
     icon: &str,
 ) -> Result<(), c_int> {
     notifications::show_app(id, title, body, icon)
+}
+
+fn in_layout_range(
+    position: c_int,
+    available: c_int,
+    length: c_int,
+    start_margin: c_int,
+    end_margin: c_int,
+    alignment: u8,
+) -> bool {
+    let room = (available - start_margin - end_margin).max(0);
+
+    let (start, resolved) = match alignment {
+        1 => (start_margin + (room - length) / 2, length),
+        2 => (available - end_margin - length, length),
+        3 => (start_margin, room),
+        _ => (start_margin, length),
+    };
+
+    let resolved = resolved.max(0);
+
+    position >= start && position < start + resolved
+}
+
+fn in_layout_region(region: &LayoutRegion, x: c_int, y: c_int, width: c_int, height: c_int) -> bool {
+    in_layout_range(
+        x,
+        width,
+        region.width,
+        region.margin_left,
+        region.margin_right,
+        region.horizontal_alignment,
+    ) && in_layout_range(
+        y,
+        height,
+        region.height,
+        region.margin_top,
+        region.margin_bottom,
+        region.vertical_alignment,
+    )
+}
+
+fn in_any_region(regions: &[LayoutRegion], x: c_int, y: c_int, width: c_int, height: c_int) -> bool {
+    regions
+        .iter()
+        .any(|region| in_layout_region(region, x, y, width, height))
+}
+
+/// Replaces the drag and no-drag regions of a chromeless window.
+pub fn set_chromeless_drag_regions(
+    drag_regions: *const LayoutRegion,
+    drag_count: c_int,
+    no_drag_regions: *const LayoutRegion,
+    no_drag_count: c_int,
+) {
+    if drag_count < 0 || no_drag_count < 0 {
+        return;
+    }
+
+    if (drag_count > 0 && drag_regions.is_null()) || (no_drag_count > 0 && no_drag_regions.is_null()) {
+        return;
+    }
+
+    let drag = if drag_count > 0 {
+        // SAFETY: the caller passes `drag_count` records for the length of this call.
+        unsafe { std::slice::from_raw_parts(drag_regions, drag_count as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+
+    let no_drag = if no_drag_count > 0 {
+        // SAFETY: same as above.
+        unsafe { std::slice::from_raw_parts(no_drag_regions, no_drag_count as usize).to_vec() }
+    } else {
+        Vec::new()
+    };
+
+    with_mut(|window| {
+        window.drag_regions = drag;
+        window.no_drag_regions = no_drag;
+    });
+
+    window::update_input_shape();
+}
+
+/// Replaces the drag regions with one band across the top, which is the usual title bar.
+pub fn set_chromeless_drag_region(height: c_int, left: c_int, top: c_int, right: c_int) {
+    let region = LayoutRegion {
+        width: 0,
+        height: height.max(0),
+        margin_left: left.max(0),
+        margin_top: top.max(0),
+        margin_right: right.max(0),
+        margin_bottom: 0,
+        horizontal_alignment: 3,
+        vertical_alignment: 0,
+        _padding: [0; 2],
+    };
+
+    with_mut(|window| {
+        window.drag_regions = vec![region];
+        window.no_drag_regions.clear();
+    });
+
+    window::update_input_shape();
+}
+
+pub fn set_chromeless_resize_border(thickness: c_int) {
+    with_mut(|window| window.resize_border = thickness.max(0));
+    window::update_input_shape();
+}
+
+/// Whether the pointer is over a drag region of the active window. The coordinates are the web
+/// view's own.
+pub(crate) fn hit_test_drag(x: c_int, y: c_int) -> bool {
+    let Some((chromeless, regions, no_drag, border, width, height)) = with(|window| {
+        (
+            window.chromeless,
+            window.drag_regions.clone(),
+            window.no_drag_regions.clone(),
+            window.resize_border,
+            window.view.allocated_width(),
+            window.view.allocated_height(),
+        )
+    }) else {
+        return false;
+    };
+
+    if !chromeless || regions.is_empty() {
+        return false;
+    }
+
+    if border > 0 && (x < border || x >= width - border || y < border || y >= height - border) {
+        return false;
+    }
+
+    if in_any_region(&no_drag, x, y, width, height) {
+        return false;
+    }
+
+    in_any_region(&regions, x, y, width, height)
+}
+
+/// The resize edge for a point in the web view, or None when it is not on one.
+pub(crate) fn hit_test_resize(x: c_int, y: c_int) -> Option<gtk::gdk::WindowEdge> {
+    use gtk::gdk::WindowEdge;
+
+    let Some((chromeless, border, width, height)) = with(|window| {
+        (
+            window.chromeless,
+            window.resize_border,
+            window.view.allocated_width(),
+            window.view.allocated_height(),
+        )
+    }) else {
+        return None;
+    };
+
+    if !chromeless || border <= 0 {
+        return None;
+    }
+
+    let left = x < border;
+    let right = x >= width - border;
+    let top = y < border;
+    let bottom = y >= height - border;
+
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => WindowEdge::NorthWest,
+        (true, _, _, true) => WindowEdge::NorthEast,
+        (_, true, true, _) => WindowEdge::SouthWest,
+        (_, true, _, true) => WindowEdge::SouthEast,
+        (true, _, _, _) => WindowEdge::North,
+        (_, true, _, _) => WindowEdge::South,
+        (_, _, true, _) => WindowEdge::West,
+        (_, _, _, true) => WindowEdge::East,
+        _ => return None,
+    })
+}
+
+/// The cursor name a resize edge shows.
+pub(crate) fn resize_cursor(edge: Option<gtk::gdk::WindowEdge>) -> Option<&'static str> {
+    use gtk::gdk::WindowEdge;
+
+    Some(match edge? {
+        WindowEdge::North => "n-resize",
+        WindowEdge::South => "s-resize",
+        WindowEdge::West => "w-resize",
+        WindowEdge::East => "e-resize",
+        WindowEdge::NorthWest => "nw-resize",
+        WindowEdge::NorthEast => "ne-resize",
+        WindowEdge::SouthWest => "sw-resize",
+        WindowEdge::SouthEast => "se-resize",
+        _ => return None,
+    })
+}
+
+pub(crate) fn can_start_drag() -> bool {
+    with(|window| {
+        window.chromeless
+            && !window.drag_regions.is_empty()
+            && window.window.is_visible()
+            && !window.fullscreen
+            && !window.state.1
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn can_start_resize() -> bool {
+    with(|window| {
+        window.chromeless
+            && window.resize_border > 0
+            && window.window.is_visible()
+            && !window.fullscreen
+            && !window.state.0
+            && !window.state.1
+    })
+    .unwrap_or(false)
 }

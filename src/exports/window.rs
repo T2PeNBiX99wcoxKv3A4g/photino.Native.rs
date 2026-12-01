@@ -593,3 +593,44 @@ pub extern "C" fn Photino_SetInitialContentLoadedCallback(
 
     host::set_initial_content_loaded_callback(callback);
 }
+
+// Chromeless windows: the frame is drawn by the page, so the regions that start a move and the
+// border that starts a resize are configured from the managed side. They only mean something on
+// Linux, where the compositor needs a real pointer event; the calls exist everywhere so a
+// cross-platform application can make them.
+
+#[no_mangle]
+pub extern "C" fn Photino_SetLinuxChromelessDragRegion(
+    instance: *mut c_void,
+    height: c_int,
+    left: c_int,
+    top: c_int,
+    right: c_int,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_chromeless_drag_region(height, left, top, right);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetLinuxChromelessDragRegions(
+    instance: *mut c_void,
+    drag_regions: *const LayoutRegion,
+    drag_count: c_int,
+    no_drag_regions: *const LayoutRegion,
+    no_drag_count: c_int,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_chromeless_drag_regions(drag_regions, drag_count, no_drag_regions, no_drag_count);
+}
+
+#[no_mangle]
+pub extern "C" fn Photino_SetLinuxChromelessResizeBorderThickness(
+    instance: *mut c_void,
+    thickness: c_int,
+) {
+    let _scope = host::scope(instance);
+
+    host::set_chromeless_resize_border(thickness);
+}
