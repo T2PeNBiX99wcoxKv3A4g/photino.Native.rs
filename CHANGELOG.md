@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.1..v0.5.2) - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(macos)* Import NSSet, read the script result as a string, and drop dead code - ([ac71a16](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ac71a16b70a44e1d9c26d4c33541cae09c84452c))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([dc2f18e](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/dc2f18e8365c0cce840b6391af00390598e852e4))
+- Update version and update `CHANGELOG.md` - ([ac04d46](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ac04d46a4b935fa4e6670801134eff907345045f))
+
+
 ## [0.5.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.0..v0.5.1) - 2026-12-01
 
 ### 🐛 Bug Fixes
