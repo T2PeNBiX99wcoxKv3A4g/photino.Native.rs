@@ -467,7 +467,6 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 resize_border: if params.chromeless != 0 { 8 } else { 0 },
                 shown: show_now,
                 initial_loaded: false,
-                sized: false,
                 reported_state: if params.full_screen != 0 {
                     STATE_FULL_SCREEN
                 } else if params.maximized != 0 {

@@ -83,6 +83,7 @@ unsafe impl Send for AppCallbacks {}
 struct NotificationCallbacks {
     activated: Option<NotificationIdCallback>,
     action_activated: Option<NotificationActionCallback>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     input_activated: Option<NotificationInputCallback>,
     dismissed: Option<NotificationDismissedCallback>,
     failed: Option<NotificationIdCallback>,
@@ -158,6 +159,7 @@ pub fn app_icon() -> String {
     APP_ICON.lock().map(|slot| slot.clone()).unwrap_or_default()
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn notification_id() -> String {
     NOTIFICATION_ID
         .lock()
@@ -394,6 +396,7 @@ pub fn request_shutdown(code: c_int, force: bool) -> bool {
 }
 
 /// The platform tells the session is ending. Returns false when the managed side asked to cancel.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn session_shutdown(reason: u8) -> bool {
     let callbacks = APP.lock().map(|slot| *slot).unwrap_or_default();
 
@@ -426,6 +429,7 @@ pub fn notification_action(id: c_int, index: c_int) {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn notification_input(id: c_int, response: &str) {
     let callbacks = NOTIFICATION_CALLBACKS
         .lock()

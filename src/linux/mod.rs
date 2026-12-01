@@ -59,8 +59,6 @@ pub struct Window {
     pub initial_loaded: bool,
     /// The state the last transition reported, so it is only announced once.
     pub reported_state: u8,
-    /// Whether the window manager has reported a size yet, so startup does not fire a move.
-    pub sized: bool,
 }
 
 /// The state a window is really in, read from what the window manager reported.
@@ -481,8 +479,7 @@ mod tray;
 mod webview;
 mod window;
 
-pub use create::{claim_loop, create, destroy, quit, quit_loop, run, run_loop};
-pub use window::update_input_shape;
+pub use create::{create, destroy, quit, quit_loop, run, run_loop};
 
 /// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WebKitGTK
 /// keeps one web process per context, so there is nothing to tear down here yet.
@@ -523,9 +520,6 @@ unsafe impl Send for SendPtr {}
 pub fn on_ui_thread() -> bool {
     glib::MainContext::default().is_owner()
 }
-
-/// Nothing to record: `on_ui_thread` asks the main context.
-pub fn set_ui_thread() {}
 
 /// Queues the dispatcher's drain on the GTK loop.
 pub fn post_wakeup() {

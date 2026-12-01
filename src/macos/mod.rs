@@ -487,8 +487,6 @@ pub fn on_ui_thread() -> bool {
     on_main_thread()
 }
 
-pub fn set_ui_thread() {}
-
 /// A pointer moved to the main queue: the value is only dereferenced by the callback that owns it.
 struct SendPtr(usize);
 
