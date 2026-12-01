@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.4.2..v0.5.0) - 2026-12-01
+
+### ⛰️  Features
+
+- Notification text input, and actions on macOS - ([0c4a372](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0c4a372b2531e1ad7cc473e7f7fc7e7b21a056f2))
+- Answer permissions, run scripts with results, and report failures - ([e26873e](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/e26873e8c535cc5865aa45a0bcfcd8362d8e6b79))
+
+### ⚙️ Miscellaneous Tasks
+
+- Remove the unused per-platform shims - ([85c6629](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/85c662947f94c2ad8f6f4fc8df617e58301d2485))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([e343c31](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/e343c31e12772e3a989dcad34d3df3244fb45f31))
+- Update version and update `CHANGELOG.md` - ([2b9ca1c](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/2b9ca1cd5838f946112635cd7269046a4c593b07))
+
+
 ## [0.4.2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.4.1..v0.4.2) - 2026-12-01
 
 ### 🐛 Bug Fixes
