@@ -6,11 +6,6 @@ name: Release
 # same files are packed into the Photino.Native.Rs NuGet package.
 on:
   workflow_dispatch:
-    inputs:
-      prerelease:
-        description: 'Mark the release as a pre-release'
-        type: boolean
-        default: true
   push:
     branches:
       - main
@@ -52,4 +47,3 @@ jobs:
       publish_github_packages: true
       dotnet_version: '11.0.x'
       commit_message: 'action: Update version and update `CHANGELOG.md`'
-      prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
