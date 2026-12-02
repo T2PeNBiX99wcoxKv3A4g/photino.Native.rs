@@ -996,6 +996,23 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             );
         }
 
+        // A frame-keeping chromeless window keeps WS_OVERLAPPEDWINDOW, and the title bar goes away in
+        // WM_NCCALCSIZE. That message is sent while CreateWindowExW runs, before the window is in the
+        // map and its id is on the handle, so the frame was measured with its caption. Asking for the
+        // frame again now that the window procedure recognises this window drops it.
+        if params.chromeless != 0 && params.chromeless_keep_frame != 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            mark("create: frame recalculated");
+        }
+
         if fullscreen {
             window::cover_monitor(hwnd);
             mark("create: full screen");
