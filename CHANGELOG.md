@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.4](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.3..v0.5.4) - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- *(windows)* Drop the title bar of a frame-keeping chromeless window - ([4c290aa](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/4c290aa3ef66d875cf0b165c67a4d1bd8cfd0f24))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([dce3466](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/dce3466e947e8e1536e7ed6687375ef190de92ab))
+- Update version and update `CHANGELOG.md` - ([9e351c1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/9e351c141fab9fce5b8049ae6e6b1bc730e0c0d8))
+
+
 ## [0.5.3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.2..v0.5.3) - 2026-12-01
 
 ### 🐛 Bug Fixes
