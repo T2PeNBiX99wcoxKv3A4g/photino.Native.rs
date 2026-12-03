@@ -1067,8 +1067,8 @@ mod webview;
 mod window;
 
 pub use browser::{
-    attach_browser, create, destroy, ensure_webview2_runtime, prewarm, quit_loop, release_browser,
-    run, run_loop, set_webview2_runtime_install_allowed, set_webview2_runtime_path,
+    attach_browser, claim_loop, create, destroy, ensure_webview2_runtime, prewarm, quit_loop,
+    release_browser, run, run_loop, set_webview2_runtime_install_allowed, set_webview2_runtime_path,
     webview2_available, webview2_version,
 };
 pub use dialogs::{show_message, show_open_file, show_open_folder, show_save_file};

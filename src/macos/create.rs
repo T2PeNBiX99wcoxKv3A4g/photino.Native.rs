@@ -555,10 +555,15 @@ pub fn destroy() {
     }
 }
 
-pub fn claim_loop() {
-    // The window that pumps the run loop owns it: the process ends when that window closes, and
-    // closing any other window only closes that window.
-    with_mut(|window| window.owns_loop = true);
+/// Marks the window that pumps the run loop: the process ends when that window closes, and closing
+/// any other window only closes that window. The managed side names it when the loop starts,
+/// because only it knows which window asked to run.
+pub fn claim_loop(id: u64) {
+    WINDOWS.with(|slot| {
+        if let Some(window) = slot.borrow_mut().get_mut(&id) {
+            window.owns_loop = true;
+        }
+    });
 }
 
 /// Runs the application's run loop and returns the code it was asked to end with.
@@ -573,7 +578,10 @@ pub fn run_loop() -> c_int {
 }
 
 pub fn run() {
-    claim_loop();
+    if let Some(id) = active() {
+        claim_loop(id);
+    }
+
     let _ = run_loop();
 }
 

@@ -511,7 +511,7 @@ mod tray;
 mod webview;
 mod window;
 
-pub use create::{create, destroy, quit, quit_loop, run, run_loop};
+pub use create::{claim_loop, create, destroy, quit, quit_loop, run, run_loop};
 
 /// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WebKitGTK
 /// keeps one web process per context, so there is nothing to tear down here yet.

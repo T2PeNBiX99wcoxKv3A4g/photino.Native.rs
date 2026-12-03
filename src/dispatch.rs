@@ -36,6 +36,7 @@ mod unsupported_host {
     pub fn run_loop() -> c_int {
         0
     }
+    pub fn claim_loop(_id: u64) {}
     pub fn quit_loop(_code: c_int) {}
     pub fn notify_session_shutdown(_reason: u8) -> bool {
         false
@@ -350,8 +351,9 @@ fn apply_exit(code: c_int) -> c_int {
 }
 
 /// Runs the message loop until something quits it, then reports the exit code the managed side
-/// chose. The first caller becomes the application; a window's `WaitForExit` goes through here too.
-pub fn run() -> c_int {
+/// chose. The first caller becomes the application and names the window that pumps the loop; a
+/// window's `WaitForExit` goes through here too.
+pub fn run(owner: *mut c_void) -> c_int {
     if RUNNING.swap(true, Ordering::AcqRel) {
         // Already running: this is a window that asked to wait, and the loop belongs to someone
         // else. Waiting on it is the best available answer.
@@ -363,6 +365,11 @@ pub fn run() -> c_int {
 
     SHUTTING_DOWN.store(false, Ordering::Release);
     set_exit_code(0);
+
+    // The window that pumps the loop owns it: destroying that one ends the process, while a popup
+    // or a floating button only closes. Only the managed side knows which window asked to run, so
+    // it names it here; without it the loop could only be ended by an explicit shutdown.
+    host::claim_loop(owner as u64);
 
     startup();
 

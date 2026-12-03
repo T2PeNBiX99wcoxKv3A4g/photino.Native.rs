@@ -563,16 +563,15 @@ pub fn destroy() {
     }
 }
 
-pub fn claim_loop() {
+pub fn claim_loop(id: u64) {
     // The window that pumps the main loop owns it: the process ends when that window is closed,
-    // and closing any other window only closes that window.
-    if let Some(id) = active() {
-        WINDOWS.with(|slot| {
-            if let Some(window) = slot.borrow_mut().get_mut(&id) {
-                window.owns_loop = true;
-            }
-        });
-    }
+    // and closing any other window only closes that window. The managed side names it when the
+    // loop starts, because only it knows which window asked to run.
+    WINDOWS.with(|slot| {
+        if let Some(window) = slot.borrow_mut().get_mut(&id) {
+            window.owns_loop = true;
+        }
+    });
 }
 
 /// Runs the GTK main loop and returns the exit code it was asked to quit with.
@@ -581,8 +580,12 @@ pub fn run_loop() -> c_int {
     QUIT_CODE.load(Ordering::Acquire)
 }
 
+/// Runs the GTK main loop for the window the caller is scoped to.
 pub fn run() {
-    claim_loop();
+    if let Some(id) = active() {
+        claim_loop(id);
+    }
+
     let _ = run_loop();
 }
 

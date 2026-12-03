@@ -1052,13 +1052,12 @@ pub fn destroy() {
     }
 }
 
-/// Marks the active window as the one that pumps the loop: the process ends when it is destroyed.
-pub fn claim_loop() {
-    if let Some(id) = active() {
-        if let Ok(mut slot) = WINDOWS.lock() {
-            if let Some(window) = slot.as_mut().and_then(|map| map.get_mut(&id)) {
-                window.0.owns_loop = true;
-            }
+/// Marks the window that pumps the loop: the process ends when it is destroyed. The managed side
+/// names it when the loop starts, because only it knows which window asked to run.
+pub fn claim_loop(id: u64) {
+    if let Ok(mut slot) = WINDOWS.lock() {
+        if let Some(window) = slot.as_mut().and_then(|map| map.get_mut(&id)) {
+            window.0.owns_loop = true;
         }
     }
 }
@@ -1095,7 +1094,10 @@ pub fn run_loop() -> c_int {
 }
 
 pub fn run() {
-    claim_loop();
+    if let Some(id) = active() {
+        claim_loop(id);
+    }
+
     let _ = run_loop();
 }
 

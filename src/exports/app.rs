@@ -60,10 +60,11 @@ pub extern "C" fn Photino_App_SetNotificationCallbacks(
     1
 }
 
-/// Runs the message loop until the application quits and returns its exit code.
+/// Runs the message loop until the application quits and returns its exit code. `instance` names
+/// the window that pumps the loop, which is the one whose destruction ends the process.
 #[no_mangle]
-pub extern "C" fn Photino_App_Run() -> c_int {
-    dispatch::run()
+pub extern "C" fn Photino_App_Run(instance: *mut c_void) -> c_int {
+    dispatch::run(instance)
 }
 
 /// Asks the application to quit. Returns 0 when the managed side cancelled the request.
