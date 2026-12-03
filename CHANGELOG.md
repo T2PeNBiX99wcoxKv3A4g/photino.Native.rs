@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.6](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.5..v0.5.6) - 2026-12-03
+
+### 🐛 Bug Fixes
+
+- *(windows)* Apply the window icon and set both icon sizes - ([3de4dd5](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/3de4dd57849751a47d11b835a142e146f58bbf64))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([a9ff28f](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/a9ff28ff40f59937c176c51a06d428ea4413713d))
+- Update version and update `CHANGELOG.md` - ([3bba3ad](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/3bba3ad19f169c6ee236b53f2307fe2702f9e590))
+
+
 ## [0.5.5](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.4..v0.5.5) - 2026-12-03
 
 ### 🐛 Bug Fixes
