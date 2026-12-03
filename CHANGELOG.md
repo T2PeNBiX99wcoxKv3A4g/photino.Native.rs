@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.5](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.4..v0.5.5) - 2026-12-03
+
+### 🐛 Bug Fixes
+
+- Let the window that pumps the loop own it - ([faa3083](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/faa30837a6f1dae6d3afa4442f3678c26808a5f2))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([3d12d9c](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/3d12d9c178a26a25860f5eafce1c8337a93dd624))
+- Update version and update `CHANGELOG.md` - ([02f941c](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/02f941cc57badcce90cf16b025b781b471c886b4))
+
+
 ## [0.5.4](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.3..v0.5.4) - 2026-12-02
 
 ### 🐛 Bug Fixes
