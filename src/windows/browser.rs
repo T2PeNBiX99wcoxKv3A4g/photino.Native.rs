@@ -996,6 +996,13 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
             );
         }
 
+        // The constructor's icon was only kept for notifications; the window itself has to be told
+        // before its first paint, or the class's generic icon is what ends up in the title bar and
+        // the taskbar.
+        if let Some(icon) = text(params.window_icon_file).filter(|value| !value.is_empty()) {
+            window::set_icon_file(&icon);
+        }
+
         // A frame-keeping chromeless window keeps WS_OVERLAPPEDWINDOW, and the title bar goes away in
         // WM_NCCALCSIZE. That message is sent while CreateWindowExW runs, before the window is in the
         // map and its id is on the handle, so the frame was measured with its caption. Asking for the

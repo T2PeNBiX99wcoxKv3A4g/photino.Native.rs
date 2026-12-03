@@ -466,22 +466,35 @@ pub fn set_icon_file(path: &str) {
         return;
     };
 
-    // SAFETY: loading an icon and setting it on this window.
-    unsafe {
-        let icon = LoadImageW(
-            None,
-            &HSTRING::from(path),
-            IMAGE_ICON,
-            0,
-            0,
-            LR_LOADFROMFILE | LR_DEFAULTSIZE,
-        );
+    // Both sizes are set, like the original C++ layer did: the small icon is the title bar and the
+    // taskbar thumbnail, the big one is Alt+Tab and the taskbar button. The window class carries no
+    // icon of its own, so a size left alone keeps showing the generic application icon.
+    for (kind, horizontal, vertical) in [
+        (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+        (ICON_BIG, SM_CXICON, SM_CYICON),
+    ] {
+        // SAFETY: reading the system icon size, then loading an icon of that size from a file and
+        // setting it on this window. LR_SHARED keeps the handle for the process, so it is not
+        // destroyed here and the file can be replaced on disk later.
+        unsafe {
+            let icon = LoadImageW(
+                None,
+                &HSTRING::from(path),
+                IMAGE_ICON,
+                GetSystemMetrics(horizontal),
+                GetSystemMetrics(vertical),
+                LR_LOADFROMFILE | LR_SHARED,
+            );
 
-        if let Ok(icon) = icon {
+            let Ok(icon) = icon else {
+                trace("set_icon_file: the file could not be loaded");
+                continue;
+            };
+
             let _ = SendMessageW(
                 hwnd,
                 WM_SETICON,
-                Some(WPARAM(ICON_BIG as usize)),
+                Some(WPARAM(kind as usize)),
                 Some(LPARAM(icon.0 as isize)),
             );
         }
