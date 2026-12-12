@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.7](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.6..v0.5.7) - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(linux)* Keep the loop on a cancelled close and report the window state honestly - ([46d9ebc](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/46d9ebc1fafd92bbaecec6f40d4f805cdf231a40))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([ae12777](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/ae12777939c756774aa62cbe436a72f8499ce3d6))
+- Update version and update `CHANGELOG.md` - ([bd0e9e2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/bd0e9e246506c0cfbaab0fb60ba9135c6b5a53bc))
+
+## New Contributors ❤️
+
+* @dependabot[bot] made their first contribution
+
 ## [0.5.6](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.5..v0.5.6) - 2026-12-03
 
 ### 🐛 Bug Fixes
