@@ -248,6 +248,16 @@ pub fn get_maximized() -> bool {
     }
 }
 
+/// Windows always has both requests: `ShowWindow(SW_MINIMIZE)` and `ShowWindow(SW_MAXIMIZE)`.
+pub fn can_minimize() -> bool {
+    true
+}
+
+/// The same for maximizing.
+pub fn can_maximize() -> bool {
+    true
+}
+
 pub fn set_full_screen(full: bool) {
     let Some(hwnd) = hwnd() else {
         return;

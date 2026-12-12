@@ -82,6 +82,12 @@ mod unsupported {
     pub fn get_maximized() -> bool {
         false
     }
+    pub fn can_minimize() -> bool {
+        false
+    }
+    pub fn can_maximize() -> bool {
+        false
+    }
     pub fn set_full_screen(_full: bool) {}
     pub fn get_full_screen() -> bool {
         false

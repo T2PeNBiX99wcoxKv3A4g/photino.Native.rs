@@ -1081,11 +1081,12 @@ pub use webview::{
     set_zoom_enabled, execute_script_async,
 };
 pub use window::{
-    activate, center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,
-    get_resizable, get_size, get_title, get_topmost, get_visible, get_window_state, handle, hide,
-    maximize, minimize, monitors, open_external, restore, screen_dpi, set_full_screen, set_icon_file,
-    set_max_size, set_maximized, set_min_size, set_minimized, set_position, set_resizable,
-    set_size, set_title, set_topmost, set_window_state, show, start_dragging, start_resizing,
+    activate, can_maximize, can_minimize, center, close, focus, get_full_screen, get_maximized,
+    get_minimized, get_position, get_resizable, get_size, get_title, get_topmost, get_visible,
+    get_window_state, handle, hide, maximize, minimize, monitors, open_external, restore, screen_dpi,
+    set_full_screen, set_icon_file, set_max_size, set_maximized, set_min_size, set_minimized,
+    set_position, set_resizable, set_size, set_title, set_topmost, set_window_state, show,
+    start_dragging, start_resizing,
 };
 
 /// What this build and the runtime under it are, for the diagnostics record.

@@ -9,6 +9,10 @@ use std::ptr;
 
 mod abi;
 mod dispatch;
+// The maximize and minimize state machine, which only the Linux backend needs so far; every
+// platform builds and tests it, because it is plain logic with no toolkit behind it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod window_state;
 
 pub use abi::*;
 

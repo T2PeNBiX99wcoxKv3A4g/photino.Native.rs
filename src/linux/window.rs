@@ -70,6 +70,27 @@ pub fn get_resizable() -> bool {
     with(|window| window.window.is_resizable()).unwrap_or(false)
 }
 
+/// Whether this platform has a minimize request of its own.
+pub fn can_minimize() -> bool {
+    // Wayland's xdg-shell has no minimize request, so a Wayland compositor cannot be asked to put
+    // the window on the task bar, and GDK's iconify silently does nothing there;
+    // `set_minimized(true)` hides the toplevel instead. X11 has the ICCCM request, which a window
+    // manager answers.
+    with(|window| !is_wayland(&window.window)).unwrap_or(false)
+}
+
+/// Whether this platform has a maximize request of its own.
+pub fn can_maximize() -> bool {
+    // Both Wayland (`xdg_toplevel.set_maximized`) and X11 (`_NET_WM_STATE_MAXIMIZED`) carry the
+    // request; what a tiling compositor does with it is its own policy.
+    with(|_| true).unwrap_or(false)
+}
+
+/// Whether GDK is driving a Wayland display, which is what decides how a toplevel is minimized.
+fn is_wayland(window: &gtk::Window) -> bool {
+    window.display().type_().name() == "GdkWaylandDisplay"
+}
+
 pub fn set_topmost(topmost: bool) {
     with(|window| window.window.set_keep_above(topmost));
 }
@@ -86,45 +107,157 @@ pub fn get_topmost() -> bool {
 }
 
 pub fn set_minimized(minimized: bool) {
-    with(|window| {
-        if minimized {
-            window.window.iconify();
-        } else {
-            window.window.deiconify();
-        }
+    if minimized {
+        iconify_or_hide();
+    } else {
+        bring_back();
+    }
+}
+
+/// How long the window manager is given to answer a minimize request before the window is hidden
+/// instead, in milliseconds.
+const MINIMIZE_ANSWER: u64 = 200;
+
+/// Minimizes the window, standing in for a window manager that cannot.
+///
+/// GTK asks with `gtk_window_iconify`, which is an X11 request: a window manager iconifies the
+/// window and GDK reports `ICONIFIED` back. Wayland's xdg-shell has no minimize request at all, so
+/// a Wayland compositor ignores the call and `is_iconified()` never becomes true; an Xwayland
+/// window has no ICCCM window manager behind it under such a compositor either, which is why
+/// X11 behaves the same there. Both of those are handled by hiding the toplevel instead, and
+/// `set_minimized(false)` brings it back with show and present. A hidden window is not on the task
+/// bar, so the application has to keep a way back to it: every Photino application has a tray
+/// icon, which is exactly that.
+///
+/// The request goes out first and the window manager gets `MINIMIZE_ANSWER` to answer it, so a
+/// window is iconified rather than hidden wherever something is there to iconify it.
+fn iconify_or_hide() {
+    let Some(id) = active() else {
+        return;
+    };
+
+    let Some(window) = with_mut(|window| {
+        window.minimize.request(true);
+        window.state.1 = window.minimize.get();
+        window.minimized_by_hide = false;
+        window.window.clone()
+    }) else {
+        return;
+    };
+
+    window.iconify();
+
+    glib::timeout_add_local_once(std::time::Duration::from_millis(MINIMIZE_ANSWER), move || {
+        let _scope = scope_id(id);
+        hide_when_not_iconified();
     });
+
+    super::report_state();
+}
+
+/// Hides the window when the minimize request it was given went unanswered.
+fn hide_when_not_iconified() {
+    let Some((window, minimized)) = with(|window| (window.window.clone(), window.state.1)) else {
+        return;
+    };
+
+    // A window that was restored in the meantime is left alone, wherever the request ended up.
+    if !minimized || is_iconified(&window) {
+        return;
+    }
+
+    with_mut(|window| window.minimized_by_hide = true);
+
+    window.hide();
+}
+
+/// Brings the window back from a minimize, whether the window manager iconified it or this module
+/// hid it.
+fn bring_back() {
+    let Some((window, hidden)) = with(|window| (window.window.clone(), window.minimized_by_hide))
+    else {
+        return;
+    };
+
+    end_minimize();
+
+    if hidden {
+        window.show_all();
+    }
+
+    window.deiconify();
+    window.present();
+
+    super::report_state();
+}
+
+/// Ends a minimize: the window is on screen again.
+fn end_minimize() {
+    with_mut(|window| {
+        window.minimized_by_hide = false;
+        window.minimize.request(false);
+        window.state.1 = window.minimize.get();
+    });
+}
+
+/// Whether GDK reports the window as iconified, which only a window manager that acted on the
+/// request makes true.
+fn is_iconified(window: &gtk::Window) -> bool {
+    window
+        .window()
+        .map(|gdk| gdk.state().contains(gtk::gdk::WindowState::ICONIFIED))
+        .unwrap_or(false)
 }
 
 pub fn get_minimized() -> bool {
-    with(|window| {
-        window
-            .window
-            .window()
-            .map(|gdk| gdk.state().contains(gtk::gdk::WindowState::ICONIFIED))
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
+    with(|window| window.minimize.get()).unwrap_or(false)
 }
 
 pub fn set_maximized(maximized: bool) {
-    with(|window| {
-        if maximized {
-            window.window.maximize();
-        } else {
-            window.window.unmaximize();
-        }
-    });
+    let Some(window) = with_mut(|window| {
+        window.maximize.request(maximized);
+        window.state.0 = window.maximize.get();
+        window.window.clone()
+    }) else {
+        return;
+    };
+
+    // The same request the platform's own title bar button makes: `xdg_toplevel.set_maximized` on
+    // Wayland and `_NET_WM_STATE_MAXIMIZED` on X11, which every desktop environment honours.
+    if maximized {
+        window.maximize();
+    } else {
+        window.unmaximize();
+    }
+
+    super::report_state();
 }
 
 pub fn get_maximized() -> bool {
-    with(|window| {
-        window
-            .window
-            .window()
-            .map(|gdk| gdk.state().contains(gtk::gdk::WindowState::MAXIMIZED))
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
+    // The state the window asked for, not the one GDK reports: a compositor opens a new window
+    // tiled and calls that maximized, which is not something the application asked for.
+    with(|window| window.maximize.get()).unwrap_or(false)
+}
+
+/// How long after it is shown a window has to settle before its reports count as transitions, in
+/// milliseconds. The initial state of a new window arrives within a frame or two of the first one;
+/// nobody can maximize a window that fast, so nothing a user does is missed.
+const SETTLE_GRACE: u64 = 200;
+
+/// Starts the grace period after which this window's state reports count as transitions.
+///
+/// Until then, every report belongs to the state the window was created in and only becomes the
+/// baseline: a tiling compositor reports the tiled window as maximized before or just after its
+/// first frame, and the application never asked for that.
+pub fn settle_state_later(id: u64) {
+    glib::timeout_add_local_once(std::time::Duration::from_millis(SETTLE_GRACE), move || {
+        let _scope = scope_id(id);
+
+        with_mut(|window| {
+            window.maximize.settle();
+            window.minimize.settle();
+        });
+    });
 }
 
 pub fn set_full_screen(full: bool) {
@@ -145,20 +278,28 @@ pub fn get_full_screen() -> bool {
     with(|window| window.fullscreen).unwrap_or(false)
 }
 
+/// Puts the window back into its normal state: on screen, neither minimized nor maximized.
 pub fn restore() {
+    // Only what is really on is changed: asking a tiling compositor to unmaximize a window the
+    // application never maximized would throw away the tile the user put it in.
+    if get_minimized() {
+        set_minimized(false);
+    }
+
+    if get_maximized() {
+        set_maximized(false);
+    }
+
     with(|window| window.window.present());
 }
 
 pub fn close() {
-    let owns_loop = with(|window| window.owns_loop).unwrap_or(true);
-
+    // The window manager's close arrives as the delete event, so the application hears it first and
+    // the managed `WindowClosing` handler can cancel it. Whatever it decides is the outcome: a
+    // cancelled close leaves the window open and the loop running, and a close that goes through
+    // destroys the window, whose `destroy` handler ends the loop for the window that owns it.
+    // Ending it here as well would take the whole process down even when the close was cancelled.
     with(|window| window.window.close());
-
-    // Ending the main loop takes the whole process down, so only the window that started it
-    // does that; a popup or a floating button just closes.
-    if owns_loop {
-        quit();
-    }
 }
 
 pub fn focus() {
@@ -364,19 +505,28 @@ pub fn show() {
     with_mut(|window| window.shown = true);
 
     window.show_all();
+    window.present();
 
+    // Showing the window puts it back on screen, so a minimize that was standing in for the
+    // platform's own is over before the requested state is applied below.
+    end_minimize();
+
+    // The state comes after the window is on screen, so it is applied to a window that exists:
+    // presenting a minimized one would undo the minimize.
     if !shown {
         match state {
-            STATE_MAXIMIZED => window.maximize(),
-            STATE_MINIMIZED => window.iconify(),
-            STATE_FULL_SCREEN => window.fullscreen(),
+            STATE_MAXIMIZED => set_maximized(true),
+            STATE_MINIMIZED => set_minimized(true),
+            STATE_FULL_SCREEN => set_full_screen(true),
             _ => {}
         }
     }
 
-    window.present();
-
     super::report_state();
+
+    if let Some(id) = active() {
+        settle_state_later(id);
+    }
 }
 
 pub fn hide() {

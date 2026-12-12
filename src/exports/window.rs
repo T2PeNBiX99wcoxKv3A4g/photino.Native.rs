@@ -271,6 +271,23 @@ pub extern "C" fn Photino_GetMinimized(instance: *mut c_void, minimized: *mut u8
     }
 }
 
+/// Whether the platform has a minimize request of its own. Where it does not, minimizing hides the
+/// window instead, which is what an application needs to know to offer the user a way back.
+#[no_mangle]
+pub extern "C" fn Photino_GetCanMinimize(instance: *mut c_void, can_minimize: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(host::can_minimize(), can_minimize);
+}
+
+/// Whether the platform has a maximize request of its own.
+#[no_mangle]
+pub extern "C" fn Photino_GetCanMaximize(instance: *mut c_void, can_maximize: *mut u8) {
+    let _scope = host::scope(instance);
+
+    flag(host::can_maximize(), can_maximize);
+}
+
 #[no_mangle]
 pub extern "C" fn Photino_SetMaximized(instance: *mut c_void, maximized: u8) {
     let _scope = host::scope(instance);

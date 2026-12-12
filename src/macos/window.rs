@@ -137,6 +137,18 @@ pub fn get_maximized() -> bool {
     window().map(|window| window.isZoomed()).unwrap_or(false)
 }
 
+/// Every window this backend creates carries the miniaturize button.
+pub fn can_minimize() -> bool {
+    window().is_some()
+}
+
+/// Zooming is what the green button does, and it needs the resizable style.
+pub fn can_maximize() -> bool {
+    window()
+        .map(|window| window.styleMask().contains(NSWindowStyleMask::Resizable))
+        .unwrap_or(false)
+}
+
 pub fn set_full_screen(full: bool) {
     let Some(window) = window() else {
         return;

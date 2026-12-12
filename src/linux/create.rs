@@ -349,7 +349,12 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
         with_mut(|window| {
             window.fullscreen = fullscreen;
-            window.state = (now_maximized, now_minimized);
+            // Before the window settles these are the state it was created in — a tiling
+            // compositor calls the window it just tiled maximized — so they only become the
+            // baseline; afterwards a change is a transition and is reported as one.
+            window.maximize.observe(now_maximized);
+            window.minimize.observe(now_minimized);
+            window.state = (window.maximize.get(), window.minimize.get());
         });
 
         report_state();
@@ -471,18 +476,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
 
     if show_now {
         window.show_all();
-
-        if params.full_screen != 0 {
-            window.fullscreen();
-        }
-
-        if params.maximized != 0 {
-            window.maximize();
-        }
-
-        if params.minimized != 0 {
-            window.iconify();
-        }
+        window.present();
     }
 
     WINDOWS.with(|slot| {
@@ -497,6 +491,9 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                 resource_handler: None,
                 legacy_handler: params.custom_scheme_handler,
                 state: (params.maximized != 0, params.minimized != 0),
+                maximize: RequestedState::new(params.maximized != 0),
+                minimize: RequestedState::new(params.minimized != 0),
+                minimized_by_hide: false,
                 context_menu,
                 minimum,
                 maximum,
@@ -523,6 +520,24 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         );
     });
 
+    // The state the constructor asked for goes through the same setters the managed side uses, so
+    // the reported state, the fallbacks and the window manager all agree on it.
+    if show_now {
+        if params.full_screen != 0 {
+            super::window::set_full_screen(true);
+        }
+
+        if params.maximized != 0 {
+            super::window::set_maximized(true);
+        }
+
+        if params.minimized != 0 {
+            super::window::set_minimized(true);
+        }
+
+        super::window::settle_state_later(id);
+    }
+
     // A frame drawn by the page needs the window to start its own move and resize from real pointer
     // events, which is what Wayland requires.
     if params.chromeless != 0 {
@@ -535,11 +550,53 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         super::window::set_transparent(true);
     }
 
-    // A tray icon requested while the app was starting can be built now that the toolkit is
-    // up and this thread owns it.
-    let _ = tray::build_pending_tray();
+    // A tray icon requested while the app was starting can be built now that the toolkit is up
+    // and this thread owns it. The request that queued it could not answer whether an icon exists,
+    // so the outcome is reported here instead of being dropped.
+    if tray::pending() {
+        report_tray_build(tray::build_pending_tray());
+    }
+
+    // `keepFrame` is the Windows split between "no title bar" and "no window-manager frame": GTK
+    // has only `decorated`, so a Linux window loses the frame as well. Saying so once is better
+    // than pretending the flag applied.
+    if params.chromeless != 0 && params.chromeless_keep_frame != 0 {
+        warn_once(
+            "keepFrame is not supported on Linux: the window has no frame to keep and nothing draws a title bar",
+        );
+    }
 
     id
+}
+
+/// Reports what became of a tray request that had to wait for the toolkit.
+fn report_tray_build(built: bool) {
+    if built {
+        eprintln!("photino: the tray icon requested before the window existed is now shown");
+    } else {
+        eprintln!("photino: the tray icon requested before the window existed could not be created");
+    }
+}
+
+/// Writes a limitation of this backend to stderr, once per process.
+fn warn_once(message: &'static str) {
+    static WARNED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    let first = WARNED
+        .lock()
+        .map(|mut warned| {
+            if warned.contains(&message) {
+                false
+            } else {
+                warned.push(message);
+                true
+            }
+        })
+        .unwrap_or(false);
+
+    if first {
+        eprintln!("photino: {message}");
+    }
 }
 
 pub fn destroy() {
@@ -567,8 +624,17 @@ pub fn claim_loop(id: u64) {
     // The window that pumps the main loop owns it: the process ends when that window is closed,
     // and closing any other window only closes that window. The managed side names it when the
     // loop starts, because only it knows which window asked to run.
+    //
+    // Only the first claim counts. A window that asks to wait on a loop someone else is already
+    // pumping must not take ownership from it, or closing that newcomer would end the application.
     WINDOWS.with(|slot| {
-        if let Some(window) = slot.borrow_mut().get_mut(&id) {
+        let mut windows = slot.borrow_mut();
+
+        if windows.values().any(|window| window.owns_loop) {
+            return;
+        }
+
+        if let Some(window) = windows.get_mut(&id) {
             window.owns_loop = true;
         }
     });

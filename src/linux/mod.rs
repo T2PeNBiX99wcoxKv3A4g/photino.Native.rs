@@ -6,6 +6,7 @@
 // submodules use.
 
 use super::*;
+use crate::window_state::RequestedState;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicU64;
@@ -32,8 +33,16 @@ pub struct Window {
     /// fallback while none has been set.
     pub resource_handler: Option<ResourceRequestCallback>,
     pub legacy_handler: Option<ResourceCallback>,
-    /// The maximized and minimized state the last change reported.
+    /// The maximized and minimized state the last change reported, in the terms the getters use:
+    /// what the window asked for, corrected by a real transition since it settled on screen.
     pub state: (bool, bool),
+    /// Whether the window asked to be maximized, and the last state the compositor reported.
+    pub maximize: RequestedState,
+    /// The same, for being minimized. Wayland has no minimize request, so this is also what says
+    /// whether the window was hidden to stand in for one.
+    pub minimize: RequestedState,
+    /// Whether this window is currently hidden because the platform could not minimize it.
+    pub minimized_by_hide: bool,
     /// Whether the web view may open its own context menu.
     pub context_menu: bool,
     /// The size limits the window asks its window manager for.
@@ -511,7 +520,7 @@ mod tray;
 mod webview;
 mod window;
 
-pub use create::{claim_loop, create, destroy, quit, quit_loop, run, run_loop};
+pub use create::{claim_loop, create, destroy, quit_loop, run, run_loop};
 
 /// Releasing the browser is what gives a hidden WebView2 window its memory back on Windows; WebKitGTK
 /// keeps one web process per context, so there is nothing to tear down here yet.
@@ -533,12 +542,12 @@ pub use webview::{
     set_context_menu, set_dev_tools, set_grant_browser_permissions, set_page_suspended,
 };
 pub use window::{
-    activate, center, close, focus, get_full_screen, get_maximized, get_minimized, get_position,
-    get_resizable, get_size, get_title, get_topmost, get_visible, get_window_state, get_zoom,
-    handle, hide, maximize, minimize, monitors, open_external, restore, screen_dpi, set_full_screen,
-    set_icon_file, set_max_size, set_maximized, set_min_size, set_minimized, set_position,
-    set_resizable, set_size, set_title, set_topmost, set_window_state, set_transparent, set_zoom,
-    show, start_dragging, start_resizing,
+    activate, can_maximize, can_minimize, center, close, focus, get_full_screen, get_maximized,
+    get_minimized, get_position, get_resizable, get_size, get_title, get_topmost, get_visible,
+    get_window_state, get_zoom, handle, hide, maximize, minimize, monitors, open_external, restore,
+    screen_dpi, set_full_screen, set_icon_file, set_max_size, set_maximized, set_min_size,
+    set_minimized, set_position, set_resizable, set_size, set_title, set_topmost, set_window_state,
+    set_transparent, set_zoom, show, start_dragging, start_resizing,
 };
 
 /// A pointer moved to the loop thread: the value is only dereferenced by the callback that owns it.

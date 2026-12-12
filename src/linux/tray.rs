@@ -28,8 +28,9 @@ pub fn set_tray_icon(
 
     // An icon is a GTK object, so it is built on the thread that owns the toolkit. An app can ask
     // for one while it is still starting, before that thread exists; the request then waits for
-    // the window and is built as it is created, so only a request from a thread that can reach
-    // the toolkit can answer whether the icon really appeared.
+    // the window and is built as it is created, which means nothing exists yet to report: answering
+    // "yes" there would be a claim the icon cannot back, and an app that guards its window close
+    // with this answer would be told a tray icon it does not have is waiting for it.
     if on_gtk_thread() {
         return build_pending_tray();
     }
@@ -42,10 +43,18 @@ pub fn set_tray_icon(
         });
 
         // The invoke above returned only once the closure had run, so the answer is already here.
-        return receiver.try_recv().unwrap_or(true);
+        return receiver.try_recv().unwrap_or(false);
     }
 
-    true
+    false
+}
+
+/// Whether a request is waiting for the toolkit to be up, which is what `build_pending_tray` builds.
+pub(super) fn pending() -> bool {
+    TRAY_REQUEST
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false)
 }
 
 pub fn remove_tray_icon() {
