@@ -1,5 +1,9 @@
 name: Dependabot auto-merge
 
+# `pull_request` is enough here: a Dependabot pull request from a branch of this
+# repository gets a write GITHUB_TOKEN, which is all the called workflow needs to
+# approve and enable auto-merge. `pull_request_target` is avoided because GitHub
+# blocks that event by default on public repositories.
 on:
   pull_request:
     types:
@@ -12,6 +16,9 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+
+# The called workflow never touches the Actions cache
+cache-mode: none
 
 jobs:
   automerge:
