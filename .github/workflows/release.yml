@@ -16,6 +16,7 @@ on:
       - '.gitignore'
       - '.github/workflows/dependabot-auto-merge.yml'
       - 'build-and-copy.config.json'
+      - ".github/**"
 
 permissions:
   contents: write
