@@ -5,6 +5,13 @@ name: build
 # through the same workflow and attaches them to a release.
 on:
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'NOTICE'
+      - 'LICENSE'
+      - '.gitignore'
+      - 'build-and-copy.config.json'
+      - '.github/**'
   workflow_dispatch:
 
 permissions:
