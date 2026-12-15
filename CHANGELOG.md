@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.6.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.8..v0.6.0) - 2026-12-15
+
+### ⛰️  Features
+
+- Use webview2-rs fork and windows 0.101 - ([1648997](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1648997df43882339b8839220b13115d5e5ca3c3))
+
+### 🐛 Bug Fixes
+
+- Restore windows 0.62 and ignore non-code changes in build - ([0b105f0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/0b105f0dbbe5cd838dc0e758f42ff43006ad4d3c))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update webview2-rs fork to windows-bindgen 0.104 - ([f92615c](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/f92615c619b49737a0eb9c415e7a6c21fcc3f423))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([a3468e8](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/a3468e8aa8e924a5ee78afb6b5b1259c0b6c3128))
+- Update version and update `CHANGELOG.md` - ([6288668](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/6288668bb571d6769272da8835d10d0c387716ea))
+
+
 ## [0.5.8](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.7..v0.5.8) - 2026-12-15
 
 ### ⚙️ Miscellaneous Tasks
