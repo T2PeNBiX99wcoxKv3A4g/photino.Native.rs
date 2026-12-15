@@ -244,7 +244,7 @@ pub(super) fn show_toast(app_id: &str, notification: &Notification) -> bool {
                     "toast: activated class={:?} argument={argument:?}",
                     args.as_ref()
                         .and_then(|args| args.GetRuntimeClassName().ok())
-                        .map(|name| name.to_string())
+                        .map(|name| name.to_string_lossy())
                         .unwrap_or_default()
                 ));
 
@@ -358,7 +358,7 @@ fn activation_argument(args: Option<&IInspectable>) -> String {
 
     if let Ok(args) = args.cast::<ToastNotificationActivatedEventArgs>() {
         if let Ok(argument) = args.Argument() {
-            return argument.to_string();
+            return argument.to_string_lossy();
         }
     }
 
@@ -377,7 +377,7 @@ fn activation_argument(args: Option<&IInspectable>) -> String {
         {
             let text: HSTRING = std::mem::transmute(value);
 
-            return text.to_string();
+            return text.to_string_lossy();
         }
     }
 
@@ -588,5 +588,5 @@ fn user_input(args: Option<&IInspectable>) -> Option<String> {
     let value = values.Lookup(&HSTRING::from("input")).ok()?;
     let text = value.cast::<IStringable>().ok()?.ToString().ok()?;
 
-    Some(text.to_string())
+    Some(text.to_string_lossy())
 }

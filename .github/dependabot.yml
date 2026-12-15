@@ -13,11 +13,6 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-    ignore:
-      # webview2-com 0.39 is built against windows-core 0.62; a newer windows crate in the
-      # graph breaks the Windows backend with mismatched Param/Interface types.
-      - dependency-name: "windows"
-        versions: [">=0.63"]
     commit-message:
       prefix: "chore"
       include: "scope"

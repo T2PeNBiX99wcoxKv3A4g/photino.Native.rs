@@ -112,7 +112,8 @@ pub fn app_id(link: &str) -> Option<String> {
         let value = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
         let text = BSTR::try_from(&value).ok()?;
 
-        Some(text.to_string())
+        let origin = text.display().to_string();
+        Some(origin)
     }
 }
 
