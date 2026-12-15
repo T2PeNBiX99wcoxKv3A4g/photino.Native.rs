@@ -1362,7 +1362,7 @@ dependencies = [
 [[package]]
 name = "webview2-com"
 version = "0.39.1"
-source = "git+https://github.com/T2PeNBiX99wcoxKv3A4g/webview2-rs.git?branch=main#6a00ab0351bfb26b7af2204dbed7b1419dc5da9c"
+source = "git+https://github.com/T2PeNBiX99wcoxKv3A4g/webview2-rs.git?branch=main#f90f867eb6592540dd8822f01788bd7088356df9"
 dependencies = [
  "webview2-com-macros",
  "webview2-com-sys",
@@ -1373,7 +1373,7 @@ dependencies = [
 [[package]]
 name = "webview2-com-macros"
 version = "0.8.1"
-source = "git+https://github.com/T2PeNBiX99wcoxKv3A4g/webview2-rs.git?branch=main#6a00ab0351bfb26b7af2204dbed7b1419dc5da9c"
+source = "git+https://github.com/T2PeNBiX99wcoxKv3A4g/webview2-rs.git?branch=main#f90f867eb6592540dd8822f01788bd7088356df9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1383,7 +1383,7 @@ dependencies = [
 [[package]]
 name = "webview2-com-sys"
 version = "0.39.1"
-source = "git+https://github.com/T2PeNBiX99wcoxKv3A4g/webview2-rs.git?branch=main#6a00ab0351bfb26b7af2204dbed7b1419dc5da9c"
+source = "git+https://github.com/T2PeNBiX99wcoxKv3A4g/webview2-rs.git?branch=main#f90f867eb6592540dd8822f01788bd7088356df9"
 dependencies = [
  "thiserror",
  "windows 0.101.0",
