@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.8](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.7..v0.5.8) - 2026-12-15
+
+### ⚙️ Miscellaneous Tasks
+
+- *(dependabot)* Add missing projects and group all updates - ([b62d081](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b62d081fca81cac0481b4baf6e76bf342a885e77))
+- *(dependabot)* Align the auto-merge caller with the shared definition - ([b9b7661](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b9b766159d950b08eeccbcb8a345e1dbfdb566f3))
+- Keep workflow-only pushes out of the release trigger - ([7aa768b](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/7aa768b820bf70b695421aa04b73c9e0228f627d))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([c0f36b2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/c0f36b203ecd358ab1bd783e31d8a00d80790207))
+- Update version and update `CHANGELOG.md` - ([30396f3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/30396f35b746ba37a43a0ebf8bb9127e00e7aaa9))
+
+
 ## [0.5.7](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.6..v0.5.7) - 2026-12-12
 
 ### 🐛 Bug Fixes
