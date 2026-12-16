@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.0..v0.6.1) - 2026-12-16
+
+### 🚜 Refactor
+
+- Migrate WebView2 usage to windows-bindgen 0.104 API - ([bc37b5d](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/bc37b5dae65a54efb716cb63798f288dc37e4686))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([504048f](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/504048fef21fa909f6d0eaf079e23db9b9e0bf45))
+- Update version and update `CHANGELOG.md` - ([a5c7d6c](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/a5c7d6cc55c3e4f6308dd2125ffa9dc903488df8))
+
+
 ## [0.6.0](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.5.8..v0.6.0) - 2026-12-15
 
 ### ⛰️  Features
