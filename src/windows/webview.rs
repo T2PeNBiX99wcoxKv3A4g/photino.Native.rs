@@ -4,9 +4,10 @@
 use super::*;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Profile2,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings8, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_3,
-    COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+    ICoreWebView2Controller2, ICoreWebView2Controller3,
+    ICoreWebView2ExecuteScriptCompletedHandler, ICoreWebView2Profile2, ICoreWebView2Settings,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings8, ICoreWebView2_13,
+    ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
@@ -19,9 +20,11 @@ pub fn navigate_to_url(url: &str) {
         return;
     };
 
+    let url = wide(url);
+
     // SAFETY: the copy above keeps the web view alive for this call.
     unsafe {
-        let _ = webview.Navigate(&HSTRING::from(url));
+        let _ = webview.Navigate(PWSTR(url.as_ptr() as *mut u16));
     }
 }
 
@@ -30,9 +33,11 @@ pub fn navigate_to_string(content: &str) {
         return;
     };
 
+    let content = wide(content);
+
     // SAFETY: same as above.
     unsafe {
-        let _ = webview.NavigateToString(&HSTRING::from(content));
+        let _ = webview.NavigateToString(PWSTR(content.as_ptr() as *mut u16));
     }
 }
 
@@ -62,7 +67,7 @@ pub fn set_page_suspended(suspended: bool) -> u8 {
         let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
 
         // SAFETY: the web view is alive for the call; WebView2 keeps the handler until it answers.
-        match unsafe { suspender.TrySuspend(&handler) } {
+        match unsafe { suspender.TrySuspend(&handler) }.ok() {
             Ok(()) => 1,
             Err(_) => {
                 // Nothing was suspended, so the view has to stay visible for the next show.
@@ -110,7 +115,8 @@ pub fn send_web_message(message: &str) {
     unsafe {
         if GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() {
             if let Some(webview) = webview() {
-                let _ = webview.PostWebMessageAsString(&HSTRING::from(message));
+                let message = wide(message);
+                let _ = webview.PostWebMessageAsString(PWSTR(message.as_ptr() as *mut u16));
             }
             return;
         }
@@ -130,8 +136,17 @@ pub fn execute_script(script: &str) -> bool {
         return false;
     };
 
+    let script = wide(script);
+
     // SAFETY: the copy above keeps the web view alive for this call.
-    unsafe { webview.ExecuteScript(&HSTRING::from(script), None).is_ok() }
+    unsafe {
+        webview
+            .ExecuteScript(
+                PWSTR(script.as_ptr() as *mut u16),
+                None::<&ICoreWebView2ExecuteScriptCompletedHandler>,
+            )
+            .is_ok()
+    }
 }
 
 pub fn invoke(action: Action) {
@@ -237,7 +252,7 @@ pub fn set_context_menu(enabled: bool) {
 
     // SAFETY: the copy above keeps the web view alive for this call.
     unsafe {
-        if let Ok(settings) = webview.Settings() {
+        if let Some(settings) = settings_of(&webview) {
             let _ = settings.SetAreDefaultContextMenusEnabled(enabled);
         }
     }
@@ -255,7 +270,7 @@ pub fn set_dev_tools(enabled: bool) {
 
     // SAFETY: same as above.
     unsafe {
-        if let Ok(settings) = webview.Settings() {
+        if let Some(settings) = settings_of(&webview) {
             let _ = settings.SetAreDevToolsEnabled(enabled);
         }
     }
@@ -271,7 +286,7 @@ pub fn set_browser_accelerator_keys(enabled: bool) {
     // SAFETY: the copy above keeps the web view alive for this call. The switch sits on
     // ICoreWebView2Settings3, which every runtime this ships against provides.
     unsafe {
-        if let Ok(settings) = webview.Settings() {
+        if let Some(settings) = settings_of(&webview) {
             if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
                 let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(enabled);
             }
@@ -291,7 +306,12 @@ pub fn clear_browser_autofill() {
             return;
         };
 
-        let Ok(profile) = webview.Profile() else {
+        let mut profile = None;
+        if webview.Profile(&mut profile).is_err() {
+            return;
+        }
+
+        let Some(profile) = profile else {
             return;
         };
 
@@ -316,9 +336,18 @@ fn apply_setting(change: impl FnOnce(&webview2_com::Microsoft::Web::WebView2::Wi
     };
 
     // SAFETY: the web view is alive for this call.
-    if let Ok(settings) = unsafe { webview.Settings() } {
+    if let Some(settings) = unsafe { settings_of(&webview) } {
         change(&settings);
     }
+}
+
+/// Reads the settings object off a web view.
+unsafe fn settings_of(webview: &ICoreWebView2) -> Option<ICoreWebView2Settings> {
+    let mut settings = None;
+    if webview.Settings(&mut settings).is_err() {
+        return None;
+    }
+    settings
 }
 
 pub fn set_zoom_enabled(enabled: bool) {
@@ -395,8 +424,10 @@ pub fn execute_script_async(script: &str, callback: ScriptCallback, state: *mut 
         Ok(())
     }));
 
+    let script = wide(script);
+
     // SAFETY: the web view is alive for this call and keeps the handler until it answers.
     unsafe {
-        let _ = webview.ExecuteScript(&HSTRING::from(script), &handler);
+        let _ = webview.ExecuteScript(PWSTR(script.as_ptr() as *mut u16), &handler);
     }
 }

@@ -4,9 +4,10 @@
 use super::*;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2WebResourceRequestedEventArgs,
+    self as wv, ICoreWebView2Deferral, ICoreWebView2Environment,
+    ICoreWebView2WebResourceRequestedEventArgs,
 };
-use windows::core::BOOL;
+use windows::core::{Interface, BOOL};
 use windows::Win32::System::Com::{STGM_READ, STGM_SHARE_DENY_NONE};
 use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
 
@@ -112,16 +113,27 @@ fn finish(
     let stream = file_stream.or_else(|| unsafe { SHCreateMemStream(Some(&answer.body)) });
 
     if let Some(stream) = stream {
+        let reason = wide(reason_phrase(answer.status));
+        let headers_wide = wide(&headers);
+        let mut response = None;
+
         // SAFETY: the environment and args belong to this request; the response is set before the
         // deferral completes.
         unsafe {
-            if let Ok(response) = environment.CreateWebResourceResponse(
-                &stream,
-                answer.status,
-                &HSTRING::from(reason_phrase(answer.status)),
-                &HSTRING::from(headers),
-            ) {
-                let _ = args.SetResponse(&response);
+            let stream = wv::IStream::from_raw(stream.into_raw());
+            if environment
+                .CreateWebResourceResponse(
+                    &stream,
+                    answer.status,
+                    PWSTR(reason.as_ptr() as *mut u16),
+                    PWSTR(headers_wide.as_ptr() as *mut u16),
+                    &mut response,
+                )
+                .is_ok()
+            {
+                if let Some(response) = response {
+                    let _ = args.SetResponse(&response);
+                }
             }
         }
     }
@@ -225,7 +237,11 @@ pub(super) fn serve_resource(
     trace("resource requested");
     // SAFETY: the request and its strings are alive for the length of this callback.
     unsafe {
-        let Ok(request) = args.Request() else {
+        let mut request = None;
+        if args.Request(&mut request).is_err() {
+            return;
+        }
+        let Some(request) = request else {
             return;
         };
 
@@ -246,53 +262,63 @@ pub(super) fn serve_resource(
         trace(&format!("resource {method} {uri}"));
         let mut header_text = String::new();
 
-        if let Ok(headers) = request.Headers() {
-            if let Ok(iterator) = headers.GetIterator() {
-                let mut current = BOOL(1);
+        let mut headers = None;
+        if request.Headers(&mut headers).is_ok() {
+            if let Some(headers) = headers {
+                let mut iterator = None;
+                if headers.GetIterator(&mut iterator).is_ok() {
+                    if let Some(iterator) = iterator {
+                        let mut current = BOOL(1);
 
-                while current.as_bool() {
-                    let mut name = PWSTR::null();
-                    let mut value = PWSTR::null();
+                        while current.as_bool() {
+                            let mut name = PWSTR::null();
+                            let mut value = PWSTR::null();
 
-                    if iterator.GetCurrentHeader(&mut name, &mut value).is_ok() {
-                        header_text.push_str(&take_string(name));
-                        header_text.push_str(": ");
-                        header_text.push_str(&take_string(value));
-                        header_text.push_str("\r\n");
+                            if iterator.GetCurrentHeader(&mut name, &mut value).is_ok() {
+                                header_text.push_str(&take_string(name));
+                                header_text.push_str(": ");
+                                header_text.push_str(&take_string(value));
+                                header_text.push_str("\r\n");
+                            }
+
+                            let mut next = BOOL(0);
+
+                            if iterator.MoveNext(&mut next).ok().is_err() || !next.as_bool() {
+                                break;
+                            }
+
+                            current = next;
+                        }
                     }
-
-                    let mut next = BOOL(0);
-
-                    if iterator.MoveNext(&mut next).is_err() || !next.as_bool() {
-                        break;
-                    }
-
-                    current = next;
                 }
             }
         }
 
         let mut body = Vec::new();
 
-        if let Ok(content) = request.Content() {
-            let mut chunk = [0u8; 16384];
+        let mut content = None;
+        if request.Content(&mut content).is_ok() {
+            if let Some(content) = content {
+                let mut chunk = [0u8; 16384];
 
-            loop {
-                let mut read = 0u32;
+                loop {
+                    let mut read = 0u32;
 
-                if content
-                    .Read(
-                        chunk.as_mut_ptr().cast(),
-                        chunk.len() as u32,
-                        Some(&mut read),
-                    )
-                    .is_err()
-                    || read == 0
-                {
-                    break;
+                    if content
+                        .Read(
+                            chunk.as_mut_ptr().cast(),
+                            chunk.len() as u32,
+                            Some(&mut read),
+                        )
+                        .ok()
+                        .is_err()
+                        || read == 0
+                    {
+                        break;
+                    }
+
+                    body.extend_from_slice(&chunk[..read as usize]);
                 }
-
-                body.extend_from_slice(&chunk[..read as usize]);
             }
         }
 
@@ -350,22 +376,22 @@ pub(super) fn serve_resource(
         if answer.is_null() {
             // The managed side answers later, so the request is held open until it does.
             // SAFETY: the deferral belongs to this event, and the args stay valid while it is held.
-            match args.GetDeferral() {
-                Ok(deferral) => {
-                    if let Ok(mut slot) = DEFERRED.lock() {
-                        slot.get_or_insert_with(std::collections::HashMap::new)
-                            .insert(
-                                id,
-                                Deferred {
-                                    environment: environment.clone(),
-                                    args: args.clone(),
-                                    deferral,
-                                    hwnd: hwnd().unwrap_or_default(),
-                                },
-                            );
-                    }
+            let mut deferral = None;
+            if let Err(error) = args.GetDeferral(&mut deferral).ok() {
+                trace(&format!("resource: no deferral ({error:?})"));
+            } else if let Some(deferral) = deferral {
+                if let Ok(mut slot) = DEFERRED.lock() {
+                    slot.get_or_insert_with(std::collections::HashMap::new)
+                        .insert(
+                            id,
+                            Deferred {
+                                environment: environment.clone(),
+                                args: args.clone(),
+                                deferral,
+                                hwnd: hwnd().unwrap_or_default(),
+                            },
+                        );
                 }
-                Err(error) => trace(&format!("resource: no deferral ({error:?})")),
             }
 
             return;

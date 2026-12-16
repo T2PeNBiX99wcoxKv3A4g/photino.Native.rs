@@ -5,7 +5,8 @@ use super::*;
 
 use std::sync::atomic::Ordering;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller2, ICoreWebView2Controller3,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    ICoreWebView2Controller2, ICoreWebView2Controller3,
     ICoreWebView2CustomSchemeRegistration, ICoreWebView2Environment,
     ICoreWebView2EnvironmentOptions, ICoreWebView2PermissionRequestedEventArgs,
     ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings8, COREWEBVIEW2_COLOR,
@@ -30,7 +31,7 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     ProcessFailedEventHandler,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::Interface;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -55,7 +56,7 @@ fn requested_permission(args: &ICoreWebView2PermissionRequestedEventArgs) {
     };
 
     // SAFETY: the request and its arguments are alive for this callback.
-    let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND(0);
+    let mut raw_kind = 0;
     let kind = if unsafe { args.PermissionKind(&mut raw_kind) }.is_ok() { permission_kind(raw_kind) } else { PERMISSION_UNKNOWN };
 
     let decision = match report_permission(kind, &origin) {
@@ -318,12 +319,12 @@ fn request_environment(key: EnvironmentKey) {
 
     // SAFETY: this is the entry point for everything above.
     unsafe {
-        let folder = HSTRING::from(folder.as_str());
+        let folder = wide(&folder);
         let runtime = RUNTIME_PATH
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
-            .map(HSTRING::from);
+            .map(|path| wide(&path));
 
         let options = webview2_com::CoreWebView2EnvironmentOptions::default();
 
@@ -354,17 +355,17 @@ fn request_environment(key: EnvironmentKey) {
         let options: ICoreWebView2EnvironmentOptions = options.into();
         let browser_executable = runtime
             .as_ref()
-            .map(|path| PCWSTR::from_raw(path.as_ptr()))
-            .unwrap_or_else(PCWSTR::null);
+            .map(|path| PWSTR(path.as_ptr() as *mut u16))
+            .unwrap_or_else(PWSTR::null);
 
         let result = CreateCoreWebView2EnvironmentWithOptions(
             browser_executable,
-            &folder,
-            Some(&options),
+            PWSTR(folder.as_ptr() as *mut u16),
+            &options,
             &handler,
         );
 
-        if let Err(error) = result {
+        if let Err(error) = result.ok() {
             trace(&format!(
                 "CreateCoreWebView2EnvironmentWithOptions failed: {:?}",
                 error
@@ -434,32 +435,41 @@ fn create_controller(
             unsafe {
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                let _ = controller.SetBounds(client);
+                let _ = controller.SetBounds(webview_rect(client));
                 let _ = controller.SetIsVisible(true);
 
-                let webview = controller.CoreWebView2()?;
+                let mut core_webview = None;
+                controller.CoreWebView2(&mut core_webview).ok()?;
+                let Some(webview) = core_webview else {
+                    trace("webview missing");
+                    return Ok(());
+                };
 
-                if let Ok(settings) = webview.Settings() {
-                    let _ = settings.SetAreDevToolsEnabled(dev_tools);
-                    let _ = settings.SetAreDefaultScriptDialogsEnabled(true);
-                    let _ = settings.SetIsScriptEnabled(true);
-                    let _ = settings.SetIsWebMessageEnabled(true);
-                    let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
-                    let _ = settings.SetIsStatusBarEnabled(status_bar);
-                    let _ = settings.SetIsZoomControlEnabled(zoom_enabled);
+                let mut settings = None;
+                if webview.Settings(&mut settings).is_ok() {
+                    if let Some(settings) = settings {
+                        let _ = settings.SetAreDevToolsEnabled(dev_tools);
+                        let _ = settings.SetAreDefaultScriptDialogsEnabled(true);
+                        let _ = settings.SetIsScriptEnabled(true);
+                        let _ = settings.SetIsWebMessageEnabled(true);
+                        let _ = settings.SetAreDefaultContextMenusEnabled(context_menu);
+                        let _ = settings.SetIsStatusBarEnabled(status_bar);
+                        let _ = settings.SetIsZoomControlEnabled(zoom_enabled);
 
-                    if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
-                        let _ =
-                            settings3.SetAreBrowserAcceleratorKeysEnabled(browser_accelerator_keys);
-                    }
+                        if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                            let _ = settings3
+                                .SetAreBrowserAcceleratorKeysEnabled(browser_accelerator_keys);
+                        }
 
-                    if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
-                        let _ = settings4.SetIsGeneralAutofillEnabled(general_autofill);
-                        let _ = settings4.SetIsPasswordAutosaveEnabled(password_autosave);
-                    }
+                        if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+                            let _ = settings4.SetIsGeneralAutofillEnabled(general_autofill);
+                            let _ = settings4.SetIsPasswordAutosaveEnabled(password_autosave);
+                        }
 
-                    if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
-                        let _ = settings8.SetIsReputationCheckingRequired(reputation_checking);
+                        if let Ok(settings8) = settings.cast::<ICoreWebView2Settings8>() {
+                            let _ =
+                                settings8.SetIsReputationCheckingRequired(reputation_checking);
+                        }
                     }
                 }
 
@@ -481,12 +491,12 @@ fn create_controller(
                 }
 
                 for scheme in &schemes {
-                    let filter = HSTRING::from(format!("{scheme}://*/*"));
+                    let filter = wide(&format!("{scheme}://*/*"));
                     let added = webview.AddWebResourceRequestedFilter(
-                        &filter,
+                        PWSTR(filter.as_ptr() as *mut u16),
                         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                     );
-                    trace(&format!("filter {scheme} -> {:?}", added));
+                    trace(&format!("filter {scheme} -> {:?}", added.ok()));
                 }
 
                 if !schemes.is_empty() {
@@ -508,13 +518,16 @@ fn create_controller(
                     trace(&format!("resource handler -> {:?}", registered));
                 }
 
-                let bridge = HSTRING::from(
+                let bridge = wide(
                 "window.external = {\
                     sendMessage: function(message) { window.chrome.webview.postMessage(message); },\
                     receiveMessage: function(callback) { window.chrome.webview.addEventListener('message', function(e) { callback(e.data); }); }\
                  };",
             );
-                let _ = webview.AddScriptToExecuteOnDocumentCreated(&bridge, None);
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(
+                    PWSTR(bridge.as_ptr() as *mut u16),
+                    None::<&ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>,
+                );
 
                 let mut token = Default::default();
                 let message_handler = webview2_com::WebMessageReceivedEventHandler::create(
@@ -553,7 +566,7 @@ fn create_controller(
                     let _scope = id.map(scope_id);
 
                     if let Some(args) = args {
-                        let mut raw_kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                        let mut raw_kind = 0;
                         if args.ProcessFailedKind(&mut raw_kind).is_ok() {
                             report_process_failed(process_kind(raw_kind));
                         }
@@ -638,10 +651,13 @@ fn create_controller(
                     webview.add_NavigationCompleted(&completed_handler, &mut completed_token);
 
                 if let Some(url) = start_url.as_deref() {
-                    let navigated = webview.Navigate(&HSTRING::from(url));
-                    trace(&format!("navigate {url} -> {:?}", navigated.map(|_| ())));
+                    let url_pwstr = wide(url);
+                    let navigated =
+                        webview.Navigate(PWSTR(url_pwstr.as_ptr() as *mut u16));
+                    trace(&format!("navigate {url} -> {:?}", navigated.ok()));
                 } else if let Some(html) = start_string.as_deref() {
-                    let _ = webview.NavigateToString(&HSTRING::from(html));
+                    let html_pwstr = wide(html);
+                    let _ = webview.NavigateToString(PWSTR(html_pwstr.as_ptr() as *mut u16));
                 }
 
                 with_mut(|window| {
@@ -657,7 +673,8 @@ fn create_controller(
 
     // SAFETY: the controller is created on this thread, which owns the window.
     unsafe {
-        let _ = controller_environment.CreateCoreWebView2Controller(hwnd, &controller_handler);
+        let _ =
+            controller_environment.CreateCoreWebView2Controller(hwnd.0, &controller_handler);
     }
 }
 
@@ -1134,18 +1151,20 @@ pub fn webview2_version() -> String {
         .lock()
         .ok()
         .and_then(|slot| slot.clone())
-        .map(|path| HSTRING::from(path.as_str()));
-
+        .map(|path| wide(&path));
     let folder = folder
         .as_ref()
-        .map(|value| PCWSTR(value.as_ptr()))
-        .unwrap_or(PCWSTR::null());
+        .map(|value| PWSTR(value.as_ptr() as *mut u16))
+        .unwrap_or_else(PWSTR::null);
 
     let mut version = PWSTR::null();
 
     // SAFETY: the loader fills the version string, which is freed right after it is read.
     unsafe {
-        if GetAvailableCoreWebView2BrowserVersionString(folder, &mut version).is_err() {
+        if GetAvailableCoreWebView2BrowserVersionString(folder, &mut version)
+            .ok()
+            .is_err()
+        {
             return String::new();
         }
 

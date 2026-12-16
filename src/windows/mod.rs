@@ -10,7 +10,9 @@ use std::ffi::c_int;
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Controller};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    self as wv, ICoreWebView2, ICoreWebView2Controller,
+};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -331,6 +333,16 @@ fn on_web_message(message: &str) {
 /// A NUL-terminated UTF-16 copy of a string, which is what a `CharSet.Auto` callback reads.
 fn units(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A Win32 rectangle in the shape the WebView2 bindings expect.
+fn webview_rect(rect: RECT) -> wv::RECT {
+    wv::RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
 }
 
 /// Asks the application what to do about a permission request. Returns one of the
@@ -682,7 +694,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rect);
 
             if let Some(controller) = controller() {
-                let _ = controller.SetBounds(rect);
+                let _ = controller.SetBounds(webview_rect(rect));
             }
 
             if let Some(callbacks) = callbacks() {
@@ -771,9 +783,12 @@ unsafe extern "system" fn wnd_proc(
             let text = unsafe { Box::from_raw(lparam.0 as *mut String) };
 
             if let Some(webview) = webview() {
+                let message = wide(text.as_str());
+
                 // SAFETY: the copy above keeps the web view alive for this call.
                 unsafe {
-                    let _ = webview.PostWebMessageAsString(&HSTRING::from(text.as_str()));
+                    let _ =
+                        webview.PostWebMessageAsString(PWSTR(message.as_ptr() as *mut u16));
                 }
             }
 
