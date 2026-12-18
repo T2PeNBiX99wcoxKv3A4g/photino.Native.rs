@@ -122,12 +122,18 @@ pub fn send_web_message(message: &str) {
         }
 
         let boxed = Box::into_raw(Box::new(message.to_string()));
-        let _ = PostMessageW(
+
+        if PostMessageW(
             Some(hwnd),
             WM_SEND_MESSAGE,
             WPARAM(0),
             LPARAM(boxed as isize),
-        );
+        )
+        .is_err()
+        {
+            // The window is gone, so the posted string was never handed over.
+            drop(Box::from_raw(boxed));
+        }
     }
 }
 

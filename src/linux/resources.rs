@@ -155,14 +155,60 @@ fn finish_scheme(request: &webkit2gtk::URISchemeRequest, answer: *mut WebResourc
             URISchemeResponse::new(&stream, length)
         }
         None => {
-            let stream = gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(&answer.body));
+            let body = answer.body.as_slice();
+            let stream = gtk::gio::MemoryInputStream::from_bytes(&glib::Bytes::from(body));
 
-            URISchemeResponse::new(&stream, answer.body.len() as i64)
+            URISchemeResponse::new(&stream, body.len() as i64)
         }
     };
 
-    if !answer.content_type.is_empty() {
-        response.set_content_type(&answer.content_type);
+    // All response headers beyond Content-Type travel in a Soup header block; Content-Type stays on
+    // the response so WebKit never sees it twice.
+    let mut content_type = String::new();
+    let mut has_content_type = false;
+    let http_headers = soup::MessageHeaders::new(soup::MessageHeadersType::Response);
+    let mut has_headers = false;
+
+    for line in answer.headers.lines() {
+        let line = line.trim();
+
+        if line.is_empty() {
+            continue;
+        }
+
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+
+        let name = name.trim();
+        let value = value.trim();
+
+        if name.is_empty() {
+            continue;
+        }
+
+        if name.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+            if !value.is_empty() {
+                content_type = value.to_string();
+            }
+            continue;
+        }
+
+        http_headers.append(name, value);
+        has_headers = true;
+    }
+
+    if !has_content_type && !matches!(answer.status, 204 | 304) {
+        content_type = answer.content_type;
+    }
+
+    if !content_type.is_empty() {
+        response.set_content_type(&content_type);
+    }
+
+    if has_headers {
+        response.set_http_headers(http_headers);
     }
 
     if answer.status > 0 {

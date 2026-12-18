@@ -3,6 +3,9 @@
 
 use super::*;
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::MutexGuard;
+
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     self as wv, ICoreWebView2Deferral, ICoreWebView2Environment,
     ICoreWebView2WebResourceRequestedEventArgs,
@@ -11,14 +14,9 @@ use windows::core::{Interface, BOOL};
 use windows::Win32::System::Com::{STGM_READ, STGM_SHARE_DENY_NONE};
 use windows::Win32::UI::Shell::{SHCreateMemStream, SHCreateStreamOnFileEx};
 
-/// Drops the answers that are still waiting for a window that no longer exists.
-pub(super) fn forget(hwnd: HWND) {
-    if let Ok(mut slot) = DEFERRED.lock() {
-        if let Some(map) = slot.as_mut() {
-            map.retain(|_, deferred| deferred.hwnd != hwnd);
-        }
-    }
-}
+/// Upper bound on early replies kept until their deferral registers. Normal replies resolve
+/// immediately; this only bounds truly orphaned answers.
+const MAX_PENDING_REPLIES: usize = 256;
 
 /// One scheme request waiting for its answer from managed code.
 struct Deferred {
@@ -34,11 +32,168 @@ struct Deferred {
 // posted reply both run there — and the mutex keeps the map itself sound.
 unsafe impl Send for Deferred {}
 
-static DEFERRED: Mutex<Option<std::collections::HashMap<u64, Deferred>>> = Mutex::new(None);
+/// An answer that arrived before the request's deferral was registered.
+struct PendingReply {
+    id: u64,
+    answer: *mut WebResourceResponse,
+    /// The window whose request was in flight, when known, so teardown can release the answer.
+    hwnd: Option<HWND>,
+}
+
+// SAFETY: the pointer is owned by the state machine and only read or freed while the state lock is
+// held or after it has been removed under that lock; freeing is allocator-thread-safe.
+unsafe impl Send for PendingReply {}
+
+/// The outcome of registering a deferral under the state lock.
+enum DeferralOutcome {
+    Pending(PendingReply),
+    Registered,
+}
+
+/// The deferred-request state: registered deferrals, early replies waiting for their registration,
+/// and requests whose managed handler is still running.
+struct ResourceState<D> {
+    deferred: HashMap<u64, D>,
+    pending: VecDeque<PendingReply>,
+    inflight: HashMap<u64, HWND>,
+}
+
+impl<D> Default for ResourceState<D> {
+    fn default() -> Self {
+        Self {
+            deferred: HashMap::new(),
+            pending: VecDeque::new(),
+            inflight: HashMap::new(),
+        }
+    }
+}
+
+// SAFETY: all fields are accessed under the state mutex; window handles are only compared and the
+// deferred COM objects are moved out on the thread that completes them.
+unsafe impl<D: Send> Send for ResourceState<D> {}
+
+impl<D> ResourceState<D> {
+    fn start_inflight(&mut self, id: u64, hwnd: HWND) {
+        self.inflight.insert(id, hwnd);
+    }
+
+    fn deferred(&self, id: u64) -> Option<&D> {
+        self.deferred.get(&id)
+    }
+
+    fn take_deferred(&mut self, id: u64) -> Option<D> {
+        self.deferred.remove(&id)
+    }
+
+    /// Removes the in-flight marker and any duplicate pending answer for an immediate response or
+    /// a request that could not obtain a deferral.
+    fn discard_inflight(&mut self, id: u64) -> Option<PendingReply> {
+        self.inflight.remove(&id);
+        self.take_pending(id)
+    }
+
+    /// Registers a deferral unless an early answer is waiting for it. Must be called under the
+    /// state lock so a reply either lands in `pending` first or sees the registered deferral.
+    fn register_deferral(&mut self, id: u64, make_deferred: impl FnOnce() -> D) -> DeferralOutcome {
+        self.inflight.remove(&id);
+
+        match self.take_pending(id) {
+            Some(pending) => DeferralOutcome::Pending(pending),
+            None => {
+                self.deferred.insert(id, make_deferred());
+                DeferralOutcome::Registered
+            }
+        }
+    }
+
+    fn insert_pending(&mut self, id: u64, answer: *mut WebResourceResponse) -> Vec<PendingReply> {
+        let hwnd = self.inflight.get(&id).copied();
+        let mut discarded = Vec::new();
+
+        if let Some(index) = self.pending.iter().position(|pending| pending.id == id) {
+            if let Some(old) = self.pending.remove(index) {
+                discarded.push(old);
+            }
+        }
+
+        self.pending.push_back(PendingReply { id, answer, hwnd });
+
+        while self.pending.len() > MAX_PENDING_REPLIES {
+            if let Some(old) = self.pending.pop_front() {
+                discarded.push(old);
+            }
+        }
+
+        discarded
+    }
+
+    fn take_pending(&mut self, id: u64) -> Option<PendingReply> {
+        let index = self.pending.iter().position(|pending| pending.id == id)?;
+        self.pending.remove(index)
+    }
+
+    /// Removes everything owned by a window that is going away. Pending answers with no known
+    /// window are treated as orphans and released here as well.
+    fn remove_window(
+        &mut self,
+        hwnd: HWND,
+        hwnd_of: impl Fn(&D) -> HWND,
+    ) -> (Vec<D>, Vec<PendingReply>) {
+        let keys: Vec<u64> = self
+            .deferred
+            .iter()
+            .filter(|(_, deferred)| hwnd_of(deferred) == hwnd)
+            .map(|(id, _)| *id)
+            .collect();
+        let deferred = keys
+            .into_iter()
+            .filter_map(|id| self.deferred.remove(&id))
+            .collect();
+
+        let mut pending = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.pending.len());
+
+        while let Some(reply) = self.pending.pop_front() {
+            if reply.hwnd == Some(hwnd) || reply.hwnd.is_none() {
+                pending.push(reply);
+            } else {
+                kept.push_back(reply);
+            }
+        }
+
+        self.pending = kept;
+        self.inflight.retain(|_, owner| *owner != hwnd);
+
+        (deferred, pending)
+    }
+}
+
+static STATE: Mutex<Option<ResourceState<Deferred>>> = Mutex::new(None);
+
+fn lock_state() -> MutexGuard<'static, Option<ResourceState<Deferred>>> {
+    STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Frees what managed code allocated: `AllocCoTaskMem` on that side is `CoTaskMemAlloc` here.
 unsafe fn free_managed(pointer: *mut c_void) {
     CoTaskMemFree(Some(pointer as *const c_void));
+}
+
+/// Drops the answers that are still waiting for a window that no longer exists.
+pub(super) fn forget(hwnd: HWND) {
+    let (deferred, pending) = match lock_state().as_mut() {
+        Some(state) => state.remove_window(hwnd, |deferred| deferred.hwnd),
+        None => (Vec::new(), Vec::new()),
+    };
+
+    drop(deferred);
+
+    for pending in pending {
+        // SAFETY: the pending answer was never read and belongs to the request being dropped.
+        unsafe { free_answer(pending.answer, free_managed) };
+    }
 }
 
 /// Turns the record managed code returned into a WebView2 response, streaming a file when the
@@ -64,6 +219,7 @@ fn finish(
     let mut headers = String::new();
 
     if !answer.content_type.is_empty()
+        && !matches!(answer.status, 204 | 304)
         && !answer
             .headers
             .to_ascii_lowercase()
@@ -100,8 +256,12 @@ fn finish(
         trace(&format!("resource: could not open {:?}", answer.file));
     }
 
-    if !headers.to_ascii_lowercase().contains("content-length:") && answer.file.is_none() {
-        headers.push_str(&format!("Content-Length: {}\r\n", answer.body.len()));
+    if !matches!(answer.status, 204 | 304)
+        && !headers.to_ascii_lowercase().contains("content-length:")
+        && answer.file.is_none()
+    {
+        use std::fmt::Write;
+        let _ = write!(headers, "Content-Length: {}\r\n", answer.body.len());
     }
 
     trace(&format!(
@@ -109,8 +269,12 @@ fn finish(
         answer.status, headers
     ));
 
-    // SAFETY: the body outlives the stream, which copies nothing until it is read.
-    let stream = file_stream.or_else(|| unsafe { SHCreateMemStream(Some(&answer.body)) });
+    let body = answer.body.as_slice();
+
+    // SAFETY: the body outlives the stream, which copies the bytes it needs before returning.
+    let stream = file_stream.or_else(|| unsafe {
+        SHCreateMemStream(if body.is_empty() { None } else { Some(body) })
+    });
 
     if let Some(stream) = stream {
         let reason = wide(reason_phrase(answer.status));
@@ -150,17 +314,31 @@ fn finish(
 /// it, and complete the request there.
 pub fn reply_resource(id: u64, answer: *mut WebResourceResponse) {
     // The managed side names no window when it answers, so the request says which one it came from.
-    let owner = DEFERRED.lock().ok().and_then(|slot| {
-        slot.as_ref()
-            .and_then(|map| map.get(&id))
-            .map(|deferred| deferred.hwnd)
-    });
+    let current = hwnd();
 
-    let Some(hwnd) = hwnd().or(owner) else {
-        // SAFETY: nothing will read the answer, so it is just freed.
-        unsafe { free_answer(answer, free_managed) };
-        return;
+    // Look up the owner and, when none is known yet, park the answer in the same locked step so a
+    // concurrent deferral registration either sees the pending answer or registers first.
+    let (target, discarded) = {
+        let mut guard = lock_state();
+        let state = guard.get_or_insert_with(ResourceState::default);
+        let owner = state.deferred(id).map(|deferred| deferred.hwnd);
+
+        match current.or(owner) {
+            Some(hwnd) => (Some(hwnd), Vec::new()),
+            None => (None, state.insert_pending(id, answer)),
+        }
     };
+
+    if target.is_none() {
+        for pending in discarded {
+            // SAFETY: this answer was replaced by a newer one or dropped by the pending cap.
+            unsafe { free_answer(pending.answer, free_managed) };
+        }
+
+        return;
+    }
+
+    let hwnd = target.unwrap_or_default();
 
     // SAFETY: only reads the thread that owns the handle.
     if unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() } {
@@ -186,10 +364,10 @@ pub fn reply_resource(id: u64, answer: *mut WebResourceResponse) {
 
 /// Runs on the window thread: takes the waiting request and answers it.
 pub(super) fn complete_resource(id: u64, answer: *mut WebResourceResponse) {
-    let deferred = DEFERRED
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.as_mut().and_then(|map| map.remove(&id)));
+    let deferred = match lock_state().as_mut() {
+        Some(state) => state.take_deferred(id),
+        None => None,
+    };
 
     let Some(deferred) = deferred else {
         // SAFETY: the request is gone, so the answer is only freed.
@@ -362,7 +540,15 @@ pub(super) fn serve_resource(
         let method_c = wide(&method);
         let headers_c = wide(&header_text);
 
+        let current_hwnd = hwnd().unwrap_or_default();
         let id = next_resource_id();
+
+        {
+            let mut guard = lock_state();
+            guard
+                .get_or_insert_with(ResourceState::default)
+                .start_inflight(id, current_hwnd);
+        }
 
         let answer = handler(
             id,
@@ -379,22 +565,54 @@ pub(super) fn serve_resource(
             let mut deferral = None;
             if let Err(error) = args.GetDeferral(&mut deferral).ok() {
                 trace(&format!("resource: no deferral ({error:?})"));
-            } else if let Some(deferral) = deferral {
-                if let Ok(mut slot) = DEFERRED.lock() {
-                    slot.get_or_insert_with(std::collections::HashMap::new)
-                        .insert(
-                            id,
-                            Deferred {
-                                environment: environment.clone(),
-                                args: args.clone(),
-                                deferral,
-                                hwnd: hwnd().unwrap_or_default(),
-                            },
-                        );
+            }
+
+            if let Some(deferral) = deferral {
+                let outcome = {
+                    let mut guard = lock_state();
+                    let state = guard.get_or_insert_with(ResourceState::default);
+
+                    state.register_deferral(id, || Deferred {
+                        environment: environment.clone(),
+                        args: args.clone(),
+                        deferral: deferral.clone(),
+                        hwnd: current_hwnd,
+                    })
+                };
+
+                if let DeferralOutcome::Pending(pending) = outcome {
+                    trace("resource: reply arrived before its deferral was registered");
+                    finish(environment, args, pending.answer, Some(&deferral));
                 }
+
+                return;
+            }
+
+            let pending = {
+                let mut guard = lock_state();
+                guard
+                    .as_mut()
+                    .and_then(|state| state.discard_inflight(id))
+            };
+
+            if let Some(pending) = pending {
+                trace("resource: answered pending reply without deferral");
+                finish(environment, args, pending.answer, None);
             }
 
             return;
+        }
+
+        let duplicate = {
+            let mut guard = lock_state();
+            guard
+                .as_mut()
+                .and_then(|state| state.discard_inflight(id))
+        };
+
+        if let Some(duplicate) = duplicate {
+            // The immediate handler answer wins; any duplicate early reply is freed.
+            free_answer(duplicate.answer, free_managed);
         }
 
         trace(&format!("resource answer {:?}", answer));
@@ -414,4 +632,104 @@ pub fn register_schemes(_names: &[*const c_char; 16], handler: Option<ResourceCa
 /// Stores the handler that answers the active window's scheme requests.
 pub fn set_resource_handler(handler: Option<ResourceRequestCallback>) {
     with_mut(|window| window.resource_handler = handler);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(address: usize) -> HWND {
+        HWND(address as *mut std::ffi::c_void)
+    }
+
+    #[test]
+    fn pending_reply_is_returned_when_deferral_registers_after_it() {
+        let mut state = ResourceState::<u64>::default();
+        let owner = window(1);
+
+        state.start_inflight(7, owner);
+        let discarded = state.insert_pending(7, ptr::null_mut());
+        assert!(discarded.is_empty());
+
+        match state.register_deferral(7, || 99) {
+            DeferralOutcome::Pending(pending) => {
+                assert_eq!(pending.id, 7);
+                assert_eq!(pending.hwnd, Some(owner));
+                assert!(pending.answer.is_null());
+            }
+            DeferralOutcome::Registered => panic!("pending reply should win"),
+        }
+
+        assert!(state.deferred(7).is_none());
+        assert!(state.take_pending(7).is_none());
+    }
+
+    #[test]
+    fn deferral_registered_first_is_used_by_a_later_reply() {
+        let mut state = ResourceState::<u64>::default();
+
+        state.start_inflight(7, window(1));
+
+        match state.register_deferral(7, || 42) {
+            DeferralOutcome::Registered => {}
+            DeferralOutcome::Pending(_) => panic!("no pending reply yet"),
+        }
+
+        assert_eq!(state.deferred(7), Some(&42));
+        assert!(state.take_pending(7).is_none());
+        assert_eq!(state.take_deferred(7), Some(42));
+        assert!(state.take_deferred(7).is_none());
+    }
+
+    #[test]
+    fn pending_cap_evicts_the_oldest_and_duplicates_replace() {
+        let mut state = ResourceState::<u64>::default();
+
+        for id in 1..=MAX_PENDING_REPLIES as u64 {
+            assert!(state.insert_pending(id, ptr::null_mut()).is_empty());
+        }
+
+        let discarded = state.insert_pending(MAX_PENDING_REPLIES as u64 + 1, ptr::null_mut());
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].id, 1);
+        assert_eq!(state.pending.len(), MAX_PENDING_REPLIES);
+
+        let replaced = state.insert_pending(10, ptr::null_mut());
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].id, 10);
+        assert_eq!(state.pending.len(), MAX_PENDING_REPLIES);
+
+        assert!(state.take_pending(1).is_none());
+        assert!(state.take_pending(MAX_PENDING_REPLIES as u64 + 1).is_some());
+    }
+
+    #[test]
+    fn forget_releases_only_entries_for_that_window() {
+        let mut state = ResourceState::<HWND>::default();
+        let first = window(1);
+        let second = window(2);
+
+        state.deferred.insert(4, first);
+        state.deferred.insert(5, second);
+        state.start_inflight(1, first);
+        state.insert_pending(1, ptr::null_mut());
+        state.start_inflight(2, second);
+        state.insert_pending(2, ptr::null_mut());
+        state.insert_pending(3, ptr::null_mut());
+
+        let (deferred, pending) = state.remove_window(first, |hwnd| *hwnd);
+
+        assert_eq!(deferred, vec![first]);
+        assert_eq!(
+            pending.iter().map(|reply| reply.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert!(state.deferred(4).is_none());
+        assert!(state.deferred(5).is_some());
+        assert!(state.inflight.contains_key(&2));
+        assert!(!state.inflight.contains_key(&1));
+        assert!(state.take_pending(1).is_none());
+        assert!(state.take_pending(3).is_none());
+        assert!(state.take_pending(2).is_some());
+    }
 }

@@ -1,6 +1,17 @@
 // macOS scheme handling: the handlers that answer the app's own URL schemes from managed code.
 
 use super::*;
+use objc2_foundation::{NSError, NSPOSIXErrorDomain};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// One file answer being streamed off the main thread, kept here so the task only receives calls
+/// on the main thread and a stop request can cancel the transfer.
+struct ActiveStream {
+    task: Retained<ProtocolObject<dyn WKURLSchemeTask>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 /// Stores the handler that answers the active window's scheme requests.
 pub fn set_resource_handler(handler: Option<ResourceRequestCallback>) {
@@ -33,6 +44,10 @@ thread_local! {
     /// Scheme requests waiting for an answer that arrives later.
     static DEFERRED: RefCell<std::collections::HashMap<u64, Retained<ProtocolObject<dyn WKURLSchemeTask>>>> =
         RefCell::new(std::collections::HashMap::new());
+
+    /// File answers being streamed in the background.
+    static STREAMS: RefCell<std::collections::HashMap<u64, ActiveStream>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 // Answers the app's own schemes from managed code. WebKit hands over one task per request and the
@@ -60,6 +75,22 @@ define_class!(
             DEFERRED.with(|slot| {
                 slot.borrow_mut()
                     .retain(|_, known| std::ptr::from_ref(&**known) as usize != asked);
+            });
+
+            // A file that is still streaming is stopped before another chunk reaches the task.
+            STREAMS.with(|slot| {
+                let mut streams = slot.borrow_mut();
+                let cancelled: Vec<u64> = streams
+                    .iter()
+                    .filter(|(_, stream)| std::ptr::from_ref(&*stream.task) as usize == asked)
+                    .map(|(id, _)| *id)
+                    .collect();
+
+                for id in cancelled {
+                    if let Some(stream) = streams.remove(&id) {
+                        stream.cancelled.store(true, Ordering::Release);
+                    }
+                }
             });
         }
     }
@@ -202,14 +233,24 @@ fn deliver(task: &ProtocolObject<dyn WKURLSchemeTask>, answer: *mut WebResourceR
     unsafe {
         let request = task.request();
 
-        let mut names = vec![NSString::from_str("Content-Type")];
-        let mut values = vec![NSString::from_str(if answer.content_type.is_empty() {
-            "application/octet-stream"
-        } else {
-            &answer.content_type
-        })];
+        let has_content_type_header = answer
+            .headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .any(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"));
 
-        if answer.file.is_some() {
+        let mut names = Vec::new();
+        let mut values = Vec::new();
+
+        if !answer.content_type.is_empty()
+            && !matches!(answer.status, 204 | 304)
+            && !has_content_type_header
+        {
+            names.push(NSString::from_str("Content-Type"));
+            values.push(NSString::from_str(&answer.content_type));
+        }
+
+        if answer.file.is_some() && !matches!(answer.status, 204 | 304) {
             names.push(NSString::from_str("Content-Length"));
             values.push(NSString::from_str(&length.to_string()));
         }
@@ -257,46 +298,133 @@ fn deliver(task: &ProtocolObject<dyn WKURLSchemeTask>, answer: *mut WebResourceR
             Some(path) => stream_file(task, path),
             None => {
                 if !answer.body.is_empty() {
+                    let body = answer.body.as_slice();
                     let data = NSData::initWithBytes_length(
                         NSData::alloc(),
-                        answer.body.as_ptr().cast(),
-                        answer.body.len() as NSUInteger,
+                        body.as_ptr().cast(),
+                        body.len() as NSUInteger,
                     );
 
                     task.didReceiveData(&data);
                 }
+
+                task.didFinish();
             }
         }
-
-        task.didFinish();
     }
 }
 
-/// Sends a file in chunks, so a large download never passes through this process's heap at once.
-fn stream_file(task: &ProtocolObject<dyn WKURLSchemeTask>, path: &str) {
-    use objc2_foundation::NSFileHandle;
-
-    // SAFETY: the handle reads a file the app named and is closed when it is dropped.
+/// Sends a file in chunks: reading happens on a background queue and each chunk is delivered to
+/// the task on the main queue, so a large download neither blocks the run loop nor passes through
+/// this process's heap at once.
+fn posix_error(code: i32) -> Retained<NSError> {
+    // SAFETY: Foundation copies the domain and code into a new error object.
     unsafe {
-        let Some(handle) = NSFileHandle::fileHandleForReadingAtPath(&NSString::from_str(path))
-        else {
-            return;
-        };
+        NSError::errorWithDomain_code_userInfo(NSPOSIXErrorDomain, code as isize, None)
+    }
+}
 
-        loop {
-            #[allow(deprecated)]
-            let chunk = handle.readDataOfLength(64 * 1024);
+/// Reports a file answer that could not be read on the main thread.
+fn fail_task(task: &ProtocolObject<dyn WKURLSchemeTask>, code: i32) {
+    let error = posix_error(code);
 
-            if chunk.length() == 0 {
-                break;
-            }
+    // SAFETY: the task came from WebKit on the main thread and was not completed or stopped.
+    unsafe { task.didFailWithError(&error) };
+}
 
-            task.didReceiveData(&chunk);
+fn stream_file(task: &ProtocolObject<dyn WKURLSchemeTask>, path: &str) {
+    let Some(retained) = retain(task) else {
+        fail_task(task, libc::EIO);
+        return;
+    };
+
+    let id = next_resource_id();
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    STREAMS.with(|slot| {
+        slot.borrow_mut().insert(
+            id,
+            ActiveStream {
+                task: retained,
+                cancelled: cancelled.clone(),
+            },
+        );
+    });
+
+    let path = path.to_string();
+    let queue = dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::Priority(
+        dispatch2::DispatchQueueGlobalPriority::Default,
+    ));
+
+    queue.exec_async(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut failure = None;
+
+        match std::fs::File::open(&path) {
+            Ok(mut file) => loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+
+                let read = match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) => {
+                        failure = Some(error.raw_os_error().unwrap_or(libc::EIO));
+                        break;
+                    }
+                };
+                let chunk = buffer[..read].to_vec();
+                let main_cancelled = cancelled.clone();
+
+                dispatch2::DispatchQueue::main().exec_sync(move || {
+                    if main_cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let task = STREAMS.with(|slot| {
+                        slot.borrow().get(&id).map(|stream| stream.task.clone())
+                    });
+
+                    if let Some(task) = task {
+                        // SAFETY: the task lives in STREAMS while this runs on the main thread.
+                        unsafe {
+                            let data = NSData::initWithBytes_length(
+                                NSData::alloc(),
+                                chunk.as_ptr().cast(),
+                                chunk.len() as NSUInteger,
+                            );
+
+                            task.didReceiveData(&data);
+                        }
+                    }
+                });
+            },
+            Err(error) => failure = Some(error.raw_os_error().unwrap_or(libc::EIO)),
         }
 
-        #[allow(deprecated)]
-        handle.closeFile();
-    }
+        dispatch2::DispatchQueue::main().exec_sync(move || {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+
+            let Some(stream) = STREAMS.with(|slot| slot.borrow_mut().remove(&id)) else {
+                return;
+            };
+
+            match failure {
+                Some(code) => {
+                    let error = posix_error(code);
+                    // SAFETY: the task lives in STREAMS and is failed on the main thread.
+                    unsafe { stream.task.didFailWithError(&error) };
+                }
+                None => {
+                    // SAFETY: the task lives in STREAMS and is completed on the main thread.
+                    unsafe { stream.task.didFinish() };
+                }
+            }
+        });
+    });
 }
 
 fn file_length(path: &str) -> Option<usize> {

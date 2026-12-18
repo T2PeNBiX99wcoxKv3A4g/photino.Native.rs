@@ -17,6 +17,7 @@ libc = "0.2"
 gtk = "0.19"
 glib = "0.22"
 webkit2gtk = { version = "3.0", features = ["v2_40"] }
+soup = { package = "soup3", version = "0.9" }
 javascriptcore-rs = "2.0"
 notify-rust = "4"
 serde_json = "1"
@@ -34,6 +35,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSNotification",
     "NSData",
     "NSDictionary",
+    "NSError",
     "NSURLResponse",
     "NSObject",
     "NSFileHandle",

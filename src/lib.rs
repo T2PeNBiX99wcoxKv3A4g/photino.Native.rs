@@ -69,12 +69,48 @@ pub fn next_resource_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A body buffer the managed side allocated for one answer. Ownership moves here, so it is read in
+/// place and freed with the allocator the managed side used when the answer is dropped.
+pub struct OwnedBytes {
+    pointer: *mut u8,
+    length: usize,
+    free: unsafe fn(*mut c_void),
+}
+
+impl OwnedBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        if self.pointer.is_null() || self.length == 0 {
+            &[]
+        } else {
+            // SAFETY: the managed side allocated `length` readable bytes through `pointer`.
+            unsafe { std::slice::from_raw_parts(self.pointer, self.length) }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+}
+
+impl Drop for OwnedBytes {
+    fn drop(&mut self) {
+        if !self.pointer.is_null() {
+            // SAFETY: the pointer came from the allocator the managed side used.
+            unsafe { (self.free)(self.pointer.cast()) };
+        }
+    }
+}
+
 /// One answer from the managed side, read out of the record it allocated.
 pub struct Answer {
     pub status: c_int,
     pub content_type: String,
     pub headers: String,
-    pub body: Vec<u8>,
+    pub body: OwnedBytes,
     /// A file to stream instead of the body.
     pub file: Option<String>,
 }
@@ -121,15 +157,18 @@ pub unsafe fn take_answer(
     }
     .filter(|path| !path.is_empty());
 
-    let body = if record.body.is_null() || record.body_length <= 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(record.body.cast::<u8>(), record.body_length as usize).to_vec()
+    let body = OwnedBytes {
+        pointer: record.body.cast::<u8>() as *mut u8,
+        length: if record.body.is_null() || record.body_length <= 0 {
+            0
+        } else {
+            record.body_length as usize
+        },
+        free,
     };
 
     free(record.content_type.cast());
     free(record.headers.cast());
-    free(record.body as *mut c_void);
     free(record.file_path.cast());
     free(answer.cast());
 
@@ -242,3 +281,206 @@ mod macos_backend;
 mod platform;
 
 mod exports;
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use std::ffi::CStr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+    static BODY: AtomicUsize = AtomicUsize::new(0);
+    static BODY_FREES: AtomicUsize = AtomicUsize::new(0);
+
+    fn decode(value: *const c_char) -> String {
+        if value.is_null() {
+            return String::new();
+        }
+
+        // SAFETY: the test allocations are NUL-terminated UTF-8 strings.
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    unsafe fn counting_free(pointer: *mut c_void) {
+        if pointer.is_null() {
+            return;
+        }
+
+        FREES.fetch_add(1, Ordering::SeqCst);
+
+        if pointer as usize == BODY.load(Ordering::SeqCst) {
+            BODY_FREES.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // SAFETY: every test allocation comes from libc::malloc.
+        unsafe { libc::free(pointer) };
+    }
+
+    fn reset() {
+        FREES.store(0, Ordering::SeqCst);
+        BODY.store(0, Ordering::SeqCst);
+        BODY_FREES.store(0, Ordering::SeqCst);
+    }
+
+    fn alloc_bytes(bytes: &[u8]) -> *mut u8 {
+        // SAFETY: the allocation is checked before it is written to.
+        unsafe {
+            let pointer = libc::malloc(bytes.len().max(1)).cast::<u8>();
+            assert!(!pointer.is_null());
+
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+            }
+
+            pointer
+        }
+    }
+
+    fn alloc_cstr(value: &str) -> *mut c_char {
+        // SAFETY: the allocation includes room for the terminating NUL.
+        unsafe {
+            let pointer = libc::malloc(value.len() + 1).cast::<u8>();
+            assert!(!pointer.is_null());
+            std::ptr::copy_nonoverlapping(value.as_ptr(), pointer, value.len());
+            *pointer.add(value.len()) = 0;
+            pointer.cast()
+        }
+    }
+
+    fn make_record(
+        status: c_int,
+        content_type: Option<&str>,
+        headers: Option<&str>,
+        body: *mut u8,
+        body_length: c_int,
+        file: Option<&str>,
+    ) -> *mut WebResourceResponse {
+        let record = WebResourceResponse {
+            status_code: status,
+            content_type: content_type.map(alloc_cstr).unwrap_or(ptr::null_mut()),
+            headers: headers.map(alloc_cstr).unwrap_or(ptr::null_mut()),
+            body: body.cast(),
+            body_length,
+            file_path: file.map(alloc_cstr).unwrap_or(ptr::null_mut()),
+        };
+
+        // SAFETY: the record is allocated with the same allocator counting_free releases.
+        unsafe {
+            let pointer = libc::malloc(std::mem::size_of::<WebResourceResponse>())
+                .cast::<WebResourceResponse>();
+            assert!(!pointer.is_null());
+            std::ptr::write(pointer, record);
+            pointer
+        }
+    }
+
+    #[test]
+    fn null_answer_is_ignored() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        reset();
+
+        assert!(unsafe { take_answer(ptr::null_mut(), decode, counting_free) }.is_none());
+        unsafe { free_answer(ptr::null_mut(), counting_free) };
+
+        assert_eq!(FREES.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn take_answer_reads_body_in_place_and_frees_each_allocation_once() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        reset();
+
+        let bytes = [b'a', b'b', b'c', 0, 0xff];
+        let body = alloc_bytes(&bytes);
+        BODY.store(body as usize, Ordering::SeqCst);
+
+        let record = make_record(
+            201,
+            Some("text/plain"),
+            Some("X-Test: yes\r\n"),
+            body,
+            bytes.len() as c_int,
+            Some("/tmp/file"),
+        );
+
+        let answer = unsafe { take_answer(record, decode, counting_free) }.expect("answer");
+
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.content_type, "text/plain");
+        assert_eq!(answer.headers, "X-Test: yes\r\n");
+        assert_eq!(answer.file.as_deref(), Some("/tmp/file"));
+        assert_eq!(answer.body.as_slice(), &bytes);
+        assert_eq!(answer.body.len(), bytes.len());
+        assert!(!answer.body.is_empty());
+
+        // The record and its three owned strings are released; the body stays with the answer.
+        assert_eq!(FREES.load(Ordering::SeqCst), 4);
+        assert_eq!(BODY_FREES.load(Ordering::SeqCst), 0);
+
+        drop(answer);
+
+        assert_eq!(BODY_FREES.load(Ordering::SeqCst), 1);
+        assert_eq!(FREES.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn zero_length_and_null_bodies_are_empty_and_freed_correctly() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+
+        reset();
+        let body = alloc_bytes(&[]);
+        BODY.store(body as usize, Ordering::SeqCst);
+        let record = make_record(200, None, None, body, 0, None);
+        let answer = unsafe { take_answer(record, decode, counting_free) }.expect("answer");
+
+        assert!(answer.body.as_slice().is_empty());
+        assert_eq!(answer.body.len(), 0);
+        assert!(answer.body.is_empty());
+        assert_eq!(BODY_FREES.load(Ordering::SeqCst), 0);
+
+        drop(answer);
+
+        assert_eq!(FREES.load(Ordering::SeqCst), 2);
+        assert_eq!(BODY_FREES.load(Ordering::SeqCst), 1);
+
+        reset();
+        let record = make_record(200, None, None, ptr::null_mut(), 7, None);
+        let answer = unsafe { take_answer(record, decode, counting_free) }.expect("answer");
+
+        assert!(answer.body.as_slice().is_empty());
+        assert_eq!(answer.body.len(), 0);
+        assert!(answer.body.is_empty());
+
+        drop(answer);
+
+        assert_eq!(FREES.load(Ordering::SeqCst), 1);
+        assert_eq!(BODY_FREES.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn free_answer_releases_the_record_and_body() {
+        let _guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        reset();
+
+        let body = alloc_bytes(&[1, 2, 3]);
+        BODY.store(body as usize, Ordering::SeqCst);
+
+        let record = make_record(
+            200,
+            Some("text/plain"),
+            Some("X: y"),
+            body,
+            3,
+            Some("/tmp/other"),
+        );
+
+        unsafe { free_answer(record, counting_free) };
+
+        assert_eq!(FREES.load(Ordering::SeqCst), 5);
+        assert_eq!(BODY_FREES.load(Ordering::SeqCst), 1);
+    }
+}
