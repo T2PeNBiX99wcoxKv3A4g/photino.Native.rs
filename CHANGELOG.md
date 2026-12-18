@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.1..v0.6.2) - 2026-12-18
+
+### ⚡ Performance
+
+- Reduce scheme copies and fix deferred reply race - ([da3c594](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/da3c594c1d4c814801fd56cadcddff8d60080217))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([b62d0ab](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/b62d0abff8d5302605513afc87acfe3ab1d94d93))
+- Update version and update `CHANGELOG.md` - ([034d113](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/034d1135c74001818df8d7bec2a2f5e2ad3c01f1))
+
+
 ## [0.6.1](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.0..v0.6.1) - 2026-12-16
 
 ### 🚜 Refactor
