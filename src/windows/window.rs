@@ -186,6 +186,8 @@ pub fn get_resizable() -> bool {
 }
 
 pub fn set_topmost(topmost: bool) {
+    with_mut(|window| window.topmost = topmost);
+
     if let Some(hwnd) = hwnd() {
         // SAFETY: changing this window's place in the z-order.
         unsafe {
@@ -323,6 +325,7 @@ pub fn show() {
     };
 
     let (state, shown) = with(|window| (window.state, window.shown)).unwrap_or((STATE_NORMAL, false));
+    let topmost = with(|window| window.topmost).unwrap_or(false);
 
     with_mut(|window| window.shown = true);
 
@@ -331,6 +334,9 @@ pub fn show() {
         if shown {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+            if topmost {
+                set_topmost(true);
+            }
             return;
         }
 
@@ -346,6 +352,10 @@ pub fn show() {
             }
             STATE_FULL_SCREEN => set_full_screen(true),
             _ => {}
+        }
+
+        if topmost {
+            set_topmost(true);
         }
     }
 
@@ -418,9 +428,14 @@ pub(super) fn cover_monitor(hwnd: HWND) {
         }
 
         let area = info.rcMonitor;
+        let insert_after = if with(|window| window.topmost).unwrap_or(false) {
+            HWND_TOPMOST
+        } else {
+            HWND_TOP
+        };
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            Some(insert_after),
             area.left,
             area.top,
             area.right - area.left,

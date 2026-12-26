@@ -665,6 +665,12 @@ fn create_controller(
                     window.controller = Some(controller);
                     window.title = title;
                 });
+
+                // The controller's creation resets the host window's topmost style; put it back
+                // when the window asked to stay on top.
+                if with(|window| window.topmost).unwrap_or(false) {
+                    super::window::set_topmost(true);
+                }
             }
 
             Ok(())
@@ -934,11 +940,15 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
         };
         let style = if fullscreen { WS_POPUP } else { windowed_style };
 
-        let extended = if params.transparent != 0 {
+        let mut extended = if params.transparent != 0 {
             WS_EX_LAYERED
         } else {
             WINDOW_EX_STYLE::default()
         };
+
+        if params.topmost != 0 {
+            extended |= WS_EX_TOPMOST;
+        }
 
         let hwnd = CreateWindowExW(
             extended,
@@ -1002,6 +1012,7 @@ pub fn create(params: &PhotinoInitParams) -> u64 {
                     } else {
                         STATE_NORMAL
                     },
+                    topmost: params.topmost != 0,
                     shown: false,
                     chromeless_keep_frame: params.chromeless != 0 && params.chromeless_keep_frame != 0,
                     initial_loaded: false,

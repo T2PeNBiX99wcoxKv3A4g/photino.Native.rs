@@ -47,6 +47,9 @@ pub struct Window {
     pub windowed_rect: RECT,
     /// The last state the window was reported in, so a transition is only announced once.
     pub state: u8,
+    /// Whether the window should stay above normal windows. Kept so a later WebView2 attach can
+    /// restore the style it clears while creating the controller.
+    pub topmost: bool,
     /// Whether the window was created but not shown yet (see `Initialize`/`Show`).
     pub shown: bool,
     /// Chromeless with the platform frame kept: only the non-client area is dropped.
@@ -801,6 +804,24 @@ unsafe extern "system" fn wnd_proc(
         WM_KILLFOCUS => {
             call(|callbacks| callbacks.focus_out);
             LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGING => {
+            // WebView2 clears the topmost style of the host window while attaching its controller.
+            // A window that asked to stay on top keeps its place: any z-order change that tries to
+            // drop it is rewritten before Windows applies the placement. set_topmost(false) turns
+            // the stored flag off before calling SetWindowPos, so removing it still works.
+            if with(|window| window.topmost).unwrap_or(false) && lparam.0 != 0 {
+                // SAFETY: Windows passes a live WINDOWPOS for this message.
+                unsafe {
+                    let position = &mut *(lparam.0 as *mut WINDOWPOS);
+
+                    if position.flags.0 & SWP_NOZORDER.0 == 0 {
+                        position.hwndInsertAfter = HWND_TOPMOST;
+                    }
+                }
+            }
+
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_WINDOWPOSCHANGED => DefWindowProcW(hwnd, message, wparam, lparam),
         WM_GETMINMAXINFO => {
