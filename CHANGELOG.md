@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.4](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.3..v0.6.4) - 2026-12-26
+
+### ⚙️ Miscellaneous Tasks
+
+- Drop the pull request build workflow - ([1931616](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/1931616b596f66183a62cb1f9dfaf25f927f03cb))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([5a9f55a](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/5a9f55ac69912f6634bb4ec7b6a4b69ecfa8f2c5))
+- Update version and update `CHANGELOG.md` - ([7e195f2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/7e195f2f9e69e369097eecb090a28bf8cd82859b))
+
+
 ## [0.6.3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.2..v0.6.3) - 2026-12-26
 
 ### 🐛 Bug Fixes
