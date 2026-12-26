@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.3](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.2..v0.6.3) - 2026-12-26
+
+### 🐛 Bug Fixes
+
+- *(windows)* Keep topmost windows on top across WebView2 attach - ([9734095](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/9734095284d4f3280861cc27b2e793a04de65205))
+
+### Action
+
+- Sync Cargo.lock with the released version - ([e3c80ed](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/e3c80ed1313ee933a296af784971bef66e4fd246))
+- Update version and update `CHANGELOG.md` - ([c0684a5](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/commit/c0684a50d3247e05bb9f2024b9dd033f48d83f26))
+
+
 ## [0.6.2](https://github.com/T2PeNBiX99wcoxKv3A4g/photino.Native.rs/compare/v0.6.1..v0.6.2) - 2026-12-18
 
 ### ⚡ Performance
